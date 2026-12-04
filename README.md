@@ -49,7 +49,10 @@ tino --help
 Options precede the command. The command and its arguments must be valid UTF-8.
 `-g` forwards signals to the child's process group, and `-s` enables subreaping.
 Omit `-g` in interactive shell pipelines so Ctrl-C reaches every stage when the child reads from the terminal.
-Use `-v` / `--verbose` for INFO logs and `-vv` for DEBUG.
+With `-v`, tino logs the first stop signal and its target, then the main child's
+exit status and time since that signal. The final line shows tino's exit code,
+cleanup time after the main child exited, how many other children tino reaped
+during supervision, and whether it sent SIGKILL. Use `-vv` for debug logs.
 
 SIGTERM, SIGINT and SIGQUIT start shutdown. For a custom Docker `STOPSIGNAL` such as
 SIGUSR1, pass `--stop-signal SIGUSR1`. Use the signal number for real-time signals.

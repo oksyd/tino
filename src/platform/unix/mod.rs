@@ -35,7 +35,7 @@ use signals::{
     SignalDispositionRestore, read_forwardable_signal, restore_signal_delivery, send_signal,
     setup_signal_delivery,
 };
-pub(crate) use signals::{parse_stop_signal, signal_name};
+pub(crate) use signals::{display_signal, parse_stop_signal};
 #[cfg(test)]
 use sys::Signal;
 use sys::{
@@ -149,16 +149,8 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
         use_pgroup,
         &mut signal_fd,
         terminal_job.as_mut(),
-    )
-    .map(|status| {
-        let code = if exec_status.as_ref().is_some_and(ExecStatus::can_remap) {
-            compute_exit_code(status, &cli.remap_exit)
-        } else {
-            status
-        };
-        logging::info(format_args!("exiting with {code}"));
-        code
-    });
+        exec_status.as_ref(),
+    );
     // Restore process and terminal state while supervision's signals remain
     // blocked. Attempt every restoration even after a failure, preserving the
     // supervision error when one already exists.
@@ -1967,32 +1959,78 @@ impl Shutdown {
     }
 }
 
+#[derive(Default)]
+struct ShutdownReport {
+    first_stop: Option<Instant>,
+    main_exit: Option<(i32, Instant)>,
+    reaped_secondary: u64,
+    sigkill_sent: bool,
+}
+
+impl ShutdownReport {
+    fn record_first_stop(&mut self) -> bool {
+        if self.first_stop.is_some() {
+            return false;
+        }
+        self.first_stop = Some(Instant::now());
+        true
+    }
+
+    fn main_exited(&mut self, pid: Pid, status: i32, signal: Option<i32>) {
+        let now = Instant::now();
+        self.main_exit = Some((status, now));
+        let cause = std::fmt::from_fn(|f| match signal {
+            Some(sig) => write!(f, " ({})", display_signal(sig)),
+            None => Ok(()),
+        });
+        let message = format_args!("main PID {pid} exited with status {status}{cause}");
+        if let Some(started) = self.first_stop {
+            let ms = (now - started).as_millis();
+            logging::info(format_args!("{message} after {ms} ms"));
+        } else {
+            logging::info(message);
+        }
+    }
+}
+
 fn supervise_child(
     cli: &Cli,
     child_pid: Pid,
     use_pgroup: bool,
     signal_fd: &mut SignalFd,
     terminal_job: Option<&mut TerminalJob>,
+    exec_status: Option<&ExecStatus>,
 ) -> Result<i32> {
-    let mut main_exit: Option<i32> = None;
+    let mut report = ShutdownReport::default();
     let result = supervise_child_inner(
         cli,
         child_pid,
         use_pgroup,
         signal_fd,
-        &mut main_exit,
+        &mut report,
         terminal_job,
     );
-    if result.is_err() {
-        if main_exit.is_none() {
+    let (status, exited_at) = result.inspect_err(|_| {
+        if report.main_exit.is_none() {
             // Until reaped, the child reserves its PID and initial group ID.
             cleanup_failed_supervision(child_pid, use_pgroup);
         }
         if use_pgroup {
             cleanup_failed_process_group(child_pid);
         }
-    }
-    result
+    })?;
+    let code = if exec_status.is_some_and(ExecStatus::can_remap) {
+        compute_exit_code(status, &cli.remap_exit)
+    } else {
+        status
+    };
+    logging::info(format_args!(
+        "exiting with {code}; cleanup={} ms, reaped_secondary={}, sigkill_sent={}",
+        exited_at.elapsed().as_millis(),
+        report.reaped_secondary,
+        report.sigkill_sent
+    ));
+    Ok(code)
 }
 
 fn cleanup_failed_supervision(child_pid: Pid, use_pgroup: bool) {
@@ -2068,11 +2106,11 @@ fn supervise_child_inner(
     child_pid: Pid,
     use_pgroup: bool,
     signal_fd: &mut SignalFd,
-    main_exit: &mut Option<i32>,
+    report: &mut ShutdownReport,
     mut terminal_job: Option<&mut TerminalJob>,
-) -> Result<i32> {
+) -> Result<(i32, Instant)> {
     let mut shutdown = Shutdown::Running;
-    let exit_code = loop {
+    let main_exit = loop {
         if let Some(tty) = terminal_job.as_deref_mut() {
             tty.release_child_when_ready(signal_fd)?;
         }
@@ -2095,7 +2133,7 @@ fn supervise_child_inner(
             while let Some(info) = read_forwardable_signal(signal_fd, &mut budget)? {
                 let sig = info.ssi_signo.cast_signed();
                 if sig == SIGCHLD as libc::c_int {
-                    if let Some(status) = handle_sigchld(cli, child_pid, main_exit)? {
+                    if let Some(status) = handle_sigchld(cli, child_pid, report)? {
                         job_status = Some(status);
                     }
                 } else if sig == SIGTTIN as libc::c_int || sig == SIGTTOU as libc::c_int {
@@ -2106,22 +2144,25 @@ fn supervise_child_inner(
                     }
                     let delivered_group =
                         terminal_job.and_then(|tty| tty.signaled_foreground_group(&info));
-                    forward_to_main_child(use_pgroup, child_pid, sig, delivered_group);
-                    if is_termination_signal(cli, sig) {
+                    let stop = is_termination_signal(cli, sig);
+                    let log_stop = stop && report.record_first_stop();
+                    forward_to_main_child(use_pgroup, child_pid, sig, delivered_group, log_stop);
+                    if stop {
                         shutdown = shutdown.on_termination_signal(cli.grace_ms);
                     }
                 }
-                if main_exit.is_some() || shutdown.expired() {
+                if report.main_exit.is_some() || shutdown.expired() {
                     break;
                 }
             }
         }
-        if let Some(code) = *main_exit {
-            break code;
+        if let Some(exit) = report.main_exit {
+            break exit;
         }
         if shutdown.expired() {
             logging::info(format_args!("grace period expired; sending SIGKILL"));
-            forward_to_main_child(use_pgroup, child_pid, SIGKILL as libc::c_int, None);
+            report.sigkill_sent =
+                forward_to_main_child(use_pgroup, child_pid, SIGKILL as libc::c_int, None, false);
             shutdown = Shutdown::KillSent;
         }
         if let Some(WaitStatus::Stopped(_, signal)) = job_status
@@ -2140,11 +2181,16 @@ fn supervise_child_inner(
                     && matches!(cont.wait_nohang(), Ok(Some(_)))
                     && is_termination_signal(cli, libc::SIGCONT)
                 {
+                    if report.record_first_stop() {
+                        logging::info(format_args!(
+                            "received SIGCONT; main PID {child_pid} already resumed"
+                        ));
+                    }
                     shutdown = shutdown.on_termination_signal(cli.grace_ms);
                 }
             } else if !owns_cont {
                 // Resume the job without consuming the caller's pending CONT.
-                forward_to_main_child(use_pgroup, child_pid, libc::SIGCONT, None);
+                forward_to_main_child(use_pgroup, child_pid, libc::SIGCONT, None, false);
             }
         }
     };
@@ -2153,9 +2199,7 @@ fn supervise_child_inner(
     if shutdown == Shutdown::Running
         && let Some(sig) = take_pending_termination_signal(cli, signal_fd)?
     {
-        if use_pgroup {
-            send_signal(true, child_pid, sig);
-        }
+        forward_during_cleanup(use_pgroup, child_pid, sig, report.record_first_stop());
         shutdown = shutdown.on_termination_signal(cli.grace_ms);
     }
     let cleanup_ms = cli.grace_ms.unwrap_or(CLEANUP_TIMEOUT_MS);
@@ -2171,7 +2215,7 @@ fn supervise_child_inner(
     };
     // On natural exit the group still needs its first stop signal.
     if use_pgroup && shutdown == Shutdown::Running {
-        logging::info(format_args!("sending SIGTERM to PGID"));
+        logging::info(format_args!("sending SIGTERM to PGID {child_pid}"));
         send_signal(true, child_pid, SIGTERM as libc::c_int);
     }
     let done = wait_for_cleanup(
@@ -2181,21 +2225,30 @@ fn supervise_child_inner(
         signal_fd,
         cleanup_deadline,
         cli.grace_ms.is_some(),
+        report,
     )?;
     if use_pgroup && !done {
         logging::info(format_args!("process group still alive; sending SIGKILL"));
-        send_signal(true, child_pid, SIGKILL as libc::c_int);
+        report.sigkill_sent |= send_signal(true, child_pid, SIGKILL as libc::c_int);
         // Sending SIGKILL and observing the worker's exit are separate events.
         // Even with zero grace, give the kernel time to make children waitable.
         let reap_deadline = ShutdownDeadline::after(Instant::now(), CLEANUP_TIMEOUT_MS);
-        if !wait_for_cleanup(child_pid, true, cli, signal_fd, reap_deadline, false)? {
+        if !wait_for_cleanup(
+            child_pid,
+            true,
+            cli,
+            signal_fd,
+            reap_deadline,
+            false,
+            report,
+        )? {
             logging::warn(format_args!(
                 "process group still alive after SIGKILL wait of {CLEANUP_TIMEOUT_MS} ms"
             ));
         }
     }
 
-    Ok(exit_code)
+    Ok(main_exit)
 }
 
 fn forward_to_main_child(
@@ -2203,9 +2256,17 @@ fn forward_to_main_child(
     child_pid: Pid,
     sig: libc::c_int,
     delivered_group: Option<Pid>,
-) {
-    let group_signaled =
-        use_pgroup && delivered_group != Some(child_pid) && send_signal(true, child_pid, sig);
+    log_stop: bool,
+) -> bool {
+    if log_stop && let Some(group) = delivered_group {
+        logging::info(format_args!(
+            "terminal delivered {} to PGID {group}",
+            display_signal(sig)
+        ));
+    }
+    let group_signaled = use_pgroup
+        && delivered_group != Some(child_pid)
+        && forward_signal(true, child_pid, sig, log_stop);
     // A main command may have moved groups since launch. Send directly
     // only if neither the terminal nor our group signal already targeted it.
     if group_signaled || delivered_group.is_some() {
@@ -2213,16 +2274,44 @@ fn forward_to_main_child(
             Ok(group)
                 if Some(group) == delivered_group || (group_signaled && group == child_pid) =>
             {
-                return;
+                return group_signaled;
             }
-            Err(Errno::ESRCH) => return,
+            Err(Errno::ESRCH) => return group_signaled,
             Err(err) => logging::warn(format_args!(
                 "query main child process group before direct forwarding: {err}"
             )),
             Ok(_) => {}
         }
     }
-    send_signal(false, child_pid, sig);
+    forward_signal(false, child_pid, sig, log_stop) || group_signaled
+}
+
+fn forward_signal(group: bool, pid: Pid, sig: i32, log_stop: bool) -> bool {
+    let sent = send_signal(group, pid, sig);
+    if log_stop {
+        let action = if sent {
+            "forwarded"
+        } else {
+            "could not forward"
+        };
+        let target = if group { "PGID" } else { "PID" };
+        logging::info(format_args!(
+            "{action} {} to {target} {pid}",
+            display_signal(sig)
+        ));
+    }
+    sent
+}
+
+fn forward_during_cleanup(group: bool, pid: Pid, sig: i32, log_stop: bool) {
+    if group {
+        forward_signal(true, pid, sig, log_stop);
+    } else if log_stop {
+        logging::info(format_args!(
+            "received {} after main PID {pid} exited",
+            display_signal(sig)
+        ));
+    }
 }
 
 fn termination_signals(cli: &Cli) -> impl Iterator<Item = libc::c_int> {
@@ -2268,24 +2357,26 @@ fn log_reaped_secondary(pid: Pid, warn_on_reap: bool) {
 fn handle_sigchld(
     cli: &Cli,
     child_pid: Pid,
-    main_exit: &mut Option<i32>,
+    report: &mut ShutdownReport,
 ) -> Result<Option<WaitStatus>> {
     let mut job_status = None;
     loop {
         match waitpid_any_nohang() {
             Ok(WaitStatus::StillAlive) => break,
-            Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => *main_exit = Some(code),
+            Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => {
+                report.main_exited(pid, code, None)
+            }
             Ok(WaitStatus::Signaled(pid, sig)) if pid == child_pid => {
-                *main_exit = Some(128 + sig);
+                report.main_exited(pid, 128 + sig, Some(sig));
             }
             Ok(status) => {
                 if matches!(status, WaitStatus::Stopped(pid, _) | WaitStatus::Continued(pid) if pid == child_pid)
                 {
                     job_status = Some(status);
                 }
-                log_wait_status(status, cli.warn_on_reap);
+                record_wait_status(status, cli.warn_on_reap, report);
             }
-            Err(Errno::ECHILD) if main_exit.is_some() => break,
+            Err(Errno::ECHILD) if report.main_exit.is_some() => break,
             Err(Errno::ECHILD) => {
                 bail!("main child is no longer waitable before its exit status was observed")
             }
@@ -2296,9 +2387,10 @@ fn handle_sigchld(
     Ok(job_status)
 }
 
-fn log_wait_status(status: WaitStatus, warn_on_reap: bool) {
+fn record_wait_status(status: WaitStatus, warn_on_reap: bool, report: &mut ShutdownReport) {
     match status {
         WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _) => {
+            report.reaped_secondary += 1;
             log_reaped_secondary(pid, warn_on_reap);
         }
         WaitStatus::Stopped(pid, sig) => {
@@ -2323,6 +2415,7 @@ fn wait_for_cleanup(
     signal_fd: &mut SignalFd,
     deadline: ShutdownDeadline,
     interruptible: bool,
+    report: &mut ShutdownReport,
 ) -> Result<bool> {
     loop {
         let mut terminate = false;
@@ -2336,15 +2429,19 @@ fn wait_for_cleanup(
             {
                 continue;
             }
-            if use_pgroup {
-                send_signal(true, child_pid, sig);
-            }
-            terminate |= is_termination_signal(cli, sig);
+            let stop = is_termination_signal(cli, sig);
+            forward_during_cleanup(
+                use_pgroup,
+                child_pid,
+                sig,
+                stop && report.record_first_stop(),
+            );
+            terminate |= stop;
             if (interruptible && terminate) || deadline.expired() {
                 break;
             }
         }
-        let children_gone = reap_available_children(cli.warn_on_reap)?;
+        let children_gone = reap_available_children(cli.warn_on_reap, report)?;
         let done = if use_pgroup {
             !process_group_exists(child_pid)
                 .with_context(|| format!("query process group {child_pid}"))?
@@ -2376,11 +2473,11 @@ fn wait_for_cleanup(
     }
 }
 
-fn reap_available_children(warn_on_reap: bool) -> Result<bool> {
+fn reap_available_children(warn_on_reap: bool, report: &mut ShutdownReport) -> Result<bool> {
     loop {
         match waitpid_any_nohang() {
             Ok(WaitStatus::StillAlive) => return Ok(false),
-            Ok(status) => log_wait_status(status, warn_on_reap),
+            Ok(status) => record_wait_status(status, warn_on_reap, report),
             Err(Errno::ECHILD) => return Ok(true),
             Err(Errno::EINTR) => continue,
             Err(e) => bail!("waitpid: {e}"),
@@ -2504,15 +2601,18 @@ mod tests {
     #[test]
     fn reaping_without_children_succeeds() {
         let _lock = CHILD_TEST_LOCK.lock().unwrap();
-        assert!(reap_available_children(false).unwrap());
+        assert!(reap_available_children(false, &mut ShutdownReport::default()).unwrap());
     }
 
     #[test]
     fn sigchld_without_waitable_main_child_errors() {
         let _lock = CHILD_TEST_LOCK.lock().unwrap();
-        let mut main_exit = None;
-        let err = handle_sigchld(&Cli::default(), Pid::from_raw(i32::MAX), &mut main_exit)
-            .expect_err("missing main child status must be explicit");
+        let err = handle_sigchld(
+            &Cli::default(),
+            Pid::from_raw(i32::MAX),
+            &mut ShutdownReport::default(),
+        )
+        .expect_err("missing main child status must be explicit");
 
         assert!(
             format!("{err:#}").contains("main child is no longer waitable"),

@@ -1370,6 +1370,7 @@ sig = signal.Signals[sys.argv[1]]
 stop = {sig}
 signal.pthread_sigmask(signal.SIG_BLOCK, stop)
 supervisor, main = os.getppid(), os.getpid()
+print(main, flush=True)
 if os.fork():
     os.kill(supervisor, sig)
     os._exit(42 if signal.sigtimedwait(stop, 3) else 1)
@@ -1387,13 +1388,36 @@ if os.getppid() == supervisor:
         print("worker finished", flush=True)
 "#;
     let output = tino_command()
-        .args(["-s", "-g"])
+        .args(["-s", "-g", "-v", "-e", "42"])
         .args(options)
         .args(["--", "python3", "-c", service, stop])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(42), "{output:?}");
-    assert_eq!(output.stdout, b"worker finished\n");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let pid: u32 = stdout
+        .strip_suffix("\nworker finished\n")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let first_stop = format!("INFO tino: forwarded {stop} to PGID {pid}");
+    assert_eq!(
+        stderr.lines().filter(|line| *line == first_stop).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("main PID {pid} exited with status 42 after ")),
+        "{stderr}"
+    );
+    let summary = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("INFO tino: exiting with 0; cleanup="))
+        .unwrap();
+    let (ms, counts) = summary.split_once(" ms, ").unwrap();
+    assert!(ms.parse::<u128>().unwrap() >= 800, "{stderr}");
+    assert_eq!(counts, "reaped_secondary=1, sigkill_sent=false");
 }
 
 #[test]
@@ -1709,6 +1733,12 @@ else:
         assert!(
             !process_exists(grandchild),
             "cleanup must reap the descendant"
+        );
+        let log = std::io::read_to_string(stderr).unwrap();
+        let sent_kill = sig != libc::SIGUSR1;
+        assert!(
+            log.contains(&format!("reaped_secondary=1, sigkill_sent={sent_kill}")),
+            "{log}"
         );
     }
 }
@@ -3369,13 +3399,15 @@ fn signal_forwarding_reaches_child() {
 fn signal_forwarding_escalates_after_grace_without_process_group() {
     let mut child = tino_command()
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .args([
+            "-v",
             "-t",
             "50",
             "--",
             "sh",
             "-c",
-            "trap '' TERM; printf 'ready\\n'; while :; do :; done",
+            "trap '' TERM; echo $$; while :; do :; done",
         ])
         .spawn()
         .expect("failed to spawn tino single-process grace test");
@@ -3386,7 +3418,7 @@ fn signal_forwarding_escalates_after_grace_without_process_group() {
         .read_line(&mut ready)
         .expect("read readiness marker for grace test");
 
-    assert_eq!(ready.trim_end(), "ready", "unexpected readiness marker");
+    let pid: u32 = ready.trim_end().parse().expect("main child PID");
     drop(stdout);
     // SAFETY: child.id() is the live child PID returned by std::process::Child.
     let rc = unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
@@ -3397,12 +3429,62 @@ fn signal_forwarding_escalates_after_grace_without_process_group() {
         std::io::Error::last_os_error()
     );
 
-    let status = child.wait().expect("failed to wait on tino grace test");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait on tino grace test");
     assert_eq!(
-        status.code(),
+        output.status.code(),
         Some(137),
         "expected non-pgroup child to be escalated to SIGKILL"
     );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == format!("INFO tino: forwarded SIGTERM to PID {pid}")),
+        "{stderr}"
+    );
+    let main = format!("INFO tino: main PID {pid} exited with status 137 (SIGKILL) after ");
+    let ms = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(&main))
+        .unwrap();
+    assert!(
+        ms.strip_suffix(" ms").unwrap().parse::<u128>().unwrap() >= 50,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("reaped_secondary=0, sigkill_sent=true"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn spontaneous_sigkill_is_not_reported_as_supervisor_escalation() {
+    for verbose in [false, true] {
+        let mut cmd = tino_command();
+        if verbose {
+            cmd.arg("-v");
+        }
+        let output = cmd
+            .args(["--", "sh", "-c", "kill -KILL $$"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(137));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if verbose {
+            assert!(
+                stderr.contains("exited with status 137 (SIGKILL)\n"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("reaped_secondary=0, sigkill_sent=false"),
+                "{stderr}"
+            );
+        } else {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+    }
 }
 
 #[test]

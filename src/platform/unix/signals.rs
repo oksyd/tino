@@ -155,10 +155,13 @@ fn named_signal_number(signal: &str) -> Option<libc::c_int> {
         .find_map(|&(name, number)| name.eq_ignore_ascii_case(signal).then_some(number))
 }
 
-pub(crate) fn signal_name(number: libc::c_int) -> Option<&'static str> {
-    NAMED_SIGNALS
-        .iter()
-        .find_map(|&(name, value)| (value == number).then_some(name))
+pub(crate) fn display_signal(number: libc::c_int) -> impl std::fmt::Display {
+    std::fmt::from_fn(
+        move |f| match NAMED_SIGNALS.iter().find(|&&(_, value)| value == number) {
+            Some((name, _)) => write!(f, "SIG{name}"),
+            None => write!(f, "{number}"),
+        },
+    )
 }
 
 fn valid_signal_number(number: libc::c_int) -> bool {

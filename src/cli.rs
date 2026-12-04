@@ -117,11 +117,10 @@ impl std::str::FromStr for StopSignal {
 
 impl fmt::Display for StopSignal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(target_os = "linux")]
-        if let Some(name) = crate::platform::unix::signal_name(self.0) {
-            return write!(formatter, "SIG{name}");
+        cfg_select! {
+            target_os = "linux" => crate::platform::unix::display_signal(self.0).fmt(formatter),
+            _ => self.0.fmt(formatter),
         }
-        self.0.fmt(formatter)
     }
 }
 
