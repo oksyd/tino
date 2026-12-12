@@ -1,9 +1,26 @@
+## [0.1.41] - 2026-12-12
+
+### 🚀 Features
+
+- Report shutdown signals, exit status, and cleanup timing with -v
+
+### 🐛 Bug Fixes
+
+- Correct shutdown handling, Landlock setup, and env expansion
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump rust version
 ## [0.1.40] - 2026-11-24
 
 ### 🐛 Bug Fixes
 
 - Restore Ctrl-Z and fg handling for interactive jobs
 - [**breaking**] Harden PID 1 supervision and Landlock rules
+
+### ⚙️ Miscellaneous Tasks
+
+- Release tino version 0.1.40
 ## [0.1.39] - 2026-11-17
 
 ### ⚙️ Miscellaneous Tasks
