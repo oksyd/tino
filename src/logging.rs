@@ -1,7 +1,5 @@
 use std::cell::Cell;
 use std::fmt;
-#[cfg(target_os = "linux")]
-use std::fmt::Write as _;
 #[cfg(not(target_os = "linux"))]
 use std::io::{self, Write};
 use std::mem::DropGuard;
@@ -65,12 +63,11 @@ fn log(level: Level, args: fmt::Arguments<'_>) {
 
 pub(crate) fn stderr_line(args: fmt::Arguments<'_>) {
     #[cfg(target_os = "linux")]
-    let Some(mut stderr) = crate::platform::unix::sys::DiagnosticWriter::stderr() else {
-        return;
-    };
+    if let Some(stderr) = crate::platform::unix::sys::DiagnosticTarget::stderr() {
+        stderr.write_line(args);
+    }
     #[cfg(not(target_os = "linux"))]
-    let mut stderr = io::stderr().lock();
-    let _ = writeln!(stderr, "{args}");
+    let _ = writeln!(io::stderr().lock(), "{args}");
 }
 
 #[cfg(test)]

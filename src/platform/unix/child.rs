@@ -14,9 +14,9 @@ use std::{
 use super::landlock;
 use super::signals;
 use super::sys::{
-    Errno, ForkResult, Pid, SIGCHLD, SIGPIPE, SigSet, SignalAction, current_process_id,
-    exec_program, fork_process, parent_process_id, process_group_exists, process_group_of,
-    send_process_group_signal, send_process_signal, set_process_group,
+    DiagnosticTarget, Errno, ForkResult, Pid, SIGCHLD, SIGPIPE, SigSet, SignalAction, SignalFd,
+    current_process_id, exec_program, fork_process, parent_process_id, process_group_exists,
+    process_group_of, send_process_group_signal, send_process_signal, set_process_group,
 };
 
 #[derive(Default)]
@@ -148,10 +148,9 @@ fn expand_command_arg_into(mut arg: &str, depth: usize, expanded: &mut String) -
             expanded.push('$');
             arg = rest;
         } else if let Some(expression) = tail.strip_prefix('{') {
-            let (separator, end) = braced_delimiters(expression)?;
-            let body = &expression[..end];
-            expand_braced_env(body, separator, depth + 1, expanded)?;
-            arg = &expression[end + 1..];
+            let (body, rest) = split_braced_expression(expression)?;
+            expand_braced_env(body, depth + 1, expanded)?;
+            arg = rest;
         } else {
             expanded.push('$');
             arg = tail;
@@ -161,14 +160,10 @@ fn expand_command_arg_into(mut arg: &str, depth: usize, expanded: &mut String) -
     Ok(())
 }
 
-fn expand_braced_env(
-    body: &str,
-    separator: Option<usize>,
-    depth: usize,
-    expanded: &mut String,
-) -> Result<()> {
-    let (name, default) =
-        separator.map_or((body, None), |idx| (&body[..idx], Some(&body[idx + 2..])));
+fn expand_braced_env(body: &str, depth: usize, expanded: &mut String) -> Result<()> {
+    let (name, default) = body
+        .split_once(":-")
+        .map_or((body, None), |(name, value)| (name, Some(value)));
     if !super::is_env_variable_name(name) {
         return Err(Error::usage(
             "unsupported braced environment expansion (expected ${VAR} or ${VAR:-default})",
@@ -188,50 +183,21 @@ fn expand_braced_env(
     Ok(())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum EnvBraceFrame {
-    Expansion,
-    Literal,
-}
-
-// Locate the first top-level `:-` and the closing brace in the same pass.
-fn braced_delimiters(expression: &str) -> Result<(Option<usize>, usize)> {
-    let bytes = expression.as_bytes();
-    let mut stack = Vec::new();
-    let mut separator = None;
-    let mut idx = 0;
-    loop {
-        match &bytes[idx..] {
-            [] => return Err(Error::usage("missing closing '}'")),
-            [b'$', b'$', b'{', ..] => {
-                stack.push(EnvBraceFrame::Literal);
-                idx += 3;
-            }
-            [b'$', b'$', ..] => idx += 2,
-            [b'$', b'{', ..] => {
-                stack.push(EnvBraceFrame::Expansion);
-                idx += 2;
-            }
-            [b'{', ..] if stack.last() == Some(&EnvBraceFrame::Literal) => {
-                stack.push(EnvBraceFrame::Literal);
-                idx += 1;
-            }
-            [b'}', ..] => {
-                if stack.pop().is_none() {
-                    return Ok((separator, idx));
-                }
-                idx += 1;
-            }
-            [b':', b'-', ..] if stack.is_empty() && separator.is_none() => {
-                separator = Some(idx);
-                idx += 2;
-            }
-            _ => idx += 1,
+// Literal braces in defaults (e.g. JSON) nest just like `${...}` and `$${...}`.
+fn split_braced_expression(expression: &str) -> Result<(&str, &str)> {
+    let mut depth = 0usize;
+    for (idx, byte) in expression.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return Ok((&expression[..idx], &expression[idx + 1..])),
+            b'}' => depth -= 1,
+            _ => {}
         }
     }
+    Err(Error::usage("missing closing '}'"))
 }
 
-fn report_exec_failure(program: &CString, errno: Errno) -> ! {
+fn report_exec_failure(program: &CString, errno: Errno, terminal: Option<DiagnosticTarget>) -> ! {
     std::hint::cold_path();
     let hint = match errno {
         Errno::ENOENT => ": file not found; check the path or PATH lookup",
@@ -241,12 +207,14 @@ fn report_exec_failure(program: &CString, errno: Errno) -> ! {
         Errno::E2BIG => ": argument list or environment is too large",
         _ => "",
     };
-    logging::stderr_line(format_args!(
-        "tino: execvp failed for '{}'{} (errno {})",
-        program.as_bytes().escape_ascii(),
-        hint,
-        errno.raw()
-    ));
+    if let Some(stderr) = terminal.or_else(DiagnosticTarget::stderr) {
+        stderr.write_line(format_args!(
+            "tino: execvp failed for '{}'{} (errno {})",
+            program.as_bytes().escape_ascii(),
+            hint,
+            errno.raw()
+        ));
+    }
     // SAFETY: terminate the forked child without unwinding or running destructors.
     unsafe { _exit(exec_failure_exit_code(errno)) }
 }
@@ -516,6 +484,7 @@ impl Drop for ExecStatus {
 
 pub(super) struct ChildSignals<'a> {
     pub mask: &'a SigSet,
+    pub supervisor_fd: SignalFd,
     pub ignore_sigchld: bool,
     pub pdeath: Option<libc::c_int>,
 }
@@ -527,7 +496,7 @@ pub(super) fn spawn_child(
     terminal: Option<&ControllingTerminal>,
     args: Vec<String>,
     exec_status: Option<&ExecStatus>,
-) -> Result<(Pid, Option<io::PipeWriter>)> {
+) -> Result<(Pid, SignalFd, Option<io::PipeWriter>)> {
     let argv = args
         .into_iter()
         .map(CString::new)
@@ -542,11 +511,14 @@ pub(super) fn spawn_child(
         .context("open terminal launch pipe")?;
     let mut argv_ptrs = argv.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
     argv_ptrs.push(std::ptr::null());
-    let expected_parent = current_process_id();
+    let pdeath = child_signals.pdeath.map(|sig| (sig, current_process_id()));
 
     // SAFETY: the forked child only performs async-signal-safe operations before exec or exit.
     match unsafe { fork_process()? } {
         ForkResult::Child => {
+            // Only the parent reads signalfd. Free its slot before Landlock
+            // needs a descriptor for the ruleset, even under a tight fd limit.
+            drop(child_signals.supervisor_fd);
             // Match exec's disposition reset before unblocking signals or
             // applying restrictions. A forwarded signal in that window must
             // not execute a library caller's inherited handler in the child.
@@ -571,19 +543,18 @@ pub(super) fn spawn_child(
                 logging::stderr_line(format_args!("tino: failed to restore SIGCHLD in child"));
                 unsafe { _exit(1) }
             }
-            if let Some(sig) = child_signals.pdeath
-                && let Err(errno) = set_child_pdeath_signal(sig)
-            {
-                logging::stderr_line(format_args!(
-                    "tino: failed to set child parent-death signal (errno {})",
-                    errno.raw()
-                ));
-                unsafe { _exit(1) }
-            }
-            if let Some(sig) = child_signals.pdeath
-                && parent_process_id() != expected_parent
-            {
-                let _ = send_process_signal(current_process_id(), sig);
+            if let Some((sig, expected_parent)) = pdeath {
+                if let Err(errno) = set_child_pdeath_signal(sig) {
+                    logging::stderr_line(format_args!(
+                        "tino: failed to set child parent-death signal (errno {})",
+                        errno.raw()
+                    ));
+                    unsafe { _exit(1) }
+                }
+                // The parent may have exited between fork and PR_SET_PDEATHSIG.
+                if parent_process_id() != expected_parent {
+                    let _ = send_process_signal(current_process_id(), sig);
+                }
             }
             if pgroup_kill {
                 if set_process_group(Pid::from_raw(0), Pid::from_raw(0)).is_ok() {
@@ -615,6 +586,13 @@ pub(super) fn spawn_child(
                 logging::stderr_line(format_args!("tino: failed to restore signal mask in child"));
                 unsafe { _exit(1) }
             }
+            // Write restrictions may prevent reopening the terminal later.
+            // Keep a separate nonblocking, close-on-exec diagnostic handle.
+            let terminal_stderr = landlock_config
+                .filter(|config| {
+                    config.write_requested && unsafe { libc::isatty(libc::STDERR_FILENO) } == 1
+                })
+                .and_then(|_| DiagnosticTarget::stderr());
             if let Some(config) = landlock_config
                 && let Err(err) = landlock::apply(config)
             {
@@ -633,9 +611,13 @@ pub(super) fn spawn_child(
             mark_exec(true);
             let Err(err) = exec_program(program, &argv_ptrs);
             mark_exec(false);
-            report_exec_failure(program, err)
+            report_exec_failure(program, err, terminal_stderr)
         }
-        ForkResult::Parent { child } => Ok((child, gate.map(|(_, writer)| writer))),
+        ForkResult::Parent { child } => Ok((
+            child,
+            child_signals.supervisor_fd,
+            gate.map(|(_, writer)| writer),
+        )),
     }
 }
 

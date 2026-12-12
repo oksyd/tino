@@ -1,8 +1,8 @@
 use super::LandlockExplain;
 use crate::{
     Context, Error, Result, bail,
-    cli::{Cli, WritePreset},
-    diagnostic::{escape_bytes, escape_path, escape_str},
+    cli::{Cli, WritePreset, validate_port},
+    diagnostic::{escape_path, escape_str},
     logging,
 };
 #[cfg(test)]
@@ -52,23 +52,13 @@ static CHILD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 thread_local! {
-    static TEST_EXEC_SEARCH_PATH: RefCell<ExecSearchPathOverride> =
-        const { RefCell::new(ExecSearchPathOverride::Inherit) };
     static TEST_ENV_IDENTITY_PATHS: RefCell<Option<(PathBuf, PathBuf)>> =
         const { RefCell::new(None) };
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-enum ExecSearchPathOverride {
-    Inherit,
-    Value(OsString),
-    Default,
-}
-
 pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
     let child_pdeath = pdeath_signal(&cli)?;
-    let (previous_mask, mut signal_fd) = setup_signal_delivery()?;
+    let (previous_mask, signal_fd) = setup_signal_delivery()?;
     let signal_mask_restore = SignalMaskRestore::new(&previous_mask);
     // Reset inherited SIG_IGN/SA_NOCLDWAIT before fork, and restore the caller's
     // disposition before unblocking signals when supervision ends.
@@ -76,45 +66,10 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
     let effective_cmd = resolve_command_args(std::mem::take(&mut cli.cmd), cli.expand_env)
         .context("prepare child command")?;
     let landlock_config = build_landlock_config_for_args(&cli, &effective_cmd)?;
-    if let Some(config) = &landlock_config {
-        logging::debug(format_args!(
-            "landlock restriction enabled: warn_only={}, auto_allow_dev={}, writable_dirs={}, bind_tcp_ports={}, connect_tcp_ports={}, scope_signals={}, scope_abstract_unix={}, exec_allow_paths={}, device_ioctl_allow_paths={}",
-            config.warn_only,
-            config.dev_dir.is_some(),
-            config.writable_dirs.len(),
-            config.bind_tcp_ports.len(),
-            config.connect_tcp_ports.len(),
-            config.scope_signals,
-            config.scope_abstract_unix,
-            config.exec_allow_paths.len(),
-            config.device_ioctl_allow_paths.len()
-        ));
-        if logging::debug_enabled() {
-            for path in &config.writable_dirs {
-                logging::debug(format_args!(
-                    "write allow dir: {}",
-                    escape_bytes(path.as_c_str().to_bytes())
-                ));
-            }
-            for port in &config.bind_tcp_ports {
-                logging::debug(format_args!("bind TCP allow port: {}", port));
-            }
-            for port in &config.connect_tcp_ports {
-                logging::debug(format_args!("connect TCP allow port: {}", port));
-            }
-            for path in &config.exec_allow_paths {
-                logging::debug(format_args!(
-                    "exec allow path: {}",
-                    escape_bytes(path.as_c_str().to_bytes())
-                ));
-            }
-            for path in &config.device_ioctl_allow_paths {
-                logging::debug(format_args!(
-                    "device ioctl allow path: {}",
-                    escape_bytes(path.as_c_str().to_bytes())
-                ));
-            }
-        }
+    if let Some(config) = &landlock_config
+        && logging::debug_enabled()
+    {
+        log_landlock_policy(config);
     }
 
     let exec_status = (!cli.remap_exit.is_empty())
@@ -123,9 +78,10 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
         .context("track service exit status")?;
     let parent_prctl = configure_parent_prctl(&cli)?;
     let terminal = ControllingTerminal::open();
-    let (child_pid, launch_gate) = spawn_child(
+    let (child_pid, mut signal_fd, launch_gate) = spawn_child(
         ChildSignals {
             mask: &previous_mask,
+            supervisor_fd: signal_fd,
             ignore_sigchld: child_reaping_restore.was_ignored(),
             pdeath: child_pdeath,
         },
@@ -143,14 +99,26 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
     let mut terminal_job =
         terminal.map(|tty| TerminalJob::new(tty, use_pgroup.then_some(child_pid), launch_gate));
 
+    let mut report = ShutdownReport::default();
     let mut result = supervise_child(
         &cli,
         child_pid,
         use_pgroup,
         &mut signal_fd,
+        &mut report,
         terminal_job.as_mut(),
-        exec_status.as_ref(),
     );
+    // Free the poll descriptor before cleanup and final diagnostics need one.
+    drop(signal_fd);
+    if result.is_err() {
+        if report.main_exit.is_none() {
+            // Until reaped, the child reserves its PID and initial group ID.
+            cleanup_failed_supervision(child_pid, use_pgroup);
+        }
+        if use_pgroup {
+            cleanup_failed_process_group(child_pid);
+        }
+    }
     // Restore process and terminal state while supervision's signals remain
     // blocked. Attempt every restoration even after a failure, preserving the
     // supervision error when one already exists.
@@ -173,7 +141,19 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
             }
         }
     }
-    result
+    let (status, cleanup) = result?;
+    let code = if exec_status.as_ref().is_some_and(ExecStatus::can_remap) {
+        compute_exit_code(status, &cli.remap_exit)
+    } else {
+        status
+    };
+    logging::info(format_args!(
+        "exiting with {code}; cleanup={} ms, reaped_secondary={}, sigkill_sent={}",
+        cleanup.as_millis(),
+        report.reaped_secondary,
+        report.sigkill_sent
+    ));
+    Ok(code)
 }
 
 struct SignalMaskRestore<'a> {
@@ -228,31 +208,51 @@ pub(super) fn explain_config(cli: &Cli) -> Result<(Vec<String>, LandlockExplain)
         warn_only: config.warn_only,
         auto_allow_dev: config.dev_dir.is_some(),
         preset_names: config.preset_names,
-        writable_dirs: config
-            .writable_dirs
-            .iter()
-            .map(|path| explain_landlock_path(path.as_c_str()))
-            .collect(),
+        writable_dirs: explain_landlock_paths(&config.writable_dirs),
         bind_tcp_ports: config.bind_tcp_ports,
         connect_tcp_ports: config.connect_tcp_ports,
         scope_signals: config.scope_signals,
         scope_abstract_unix: config.scope_abstract_unix,
-        exec_allow_paths: config
-            .exec_allow_paths
-            .iter()
-            .map(|path| explain_landlock_path(path.as_c_str()))
-            .collect(),
-        device_ioctl_allow_paths: config
-            .device_ioctl_allow_paths
-            .iter()
-            .map(|path| explain_landlock_path(path.as_c_str()))
-            .collect(),
+        exec_allow_paths: explain_landlock_paths(&config.exec_allow_paths),
+        device_ioctl_allow_paths: explain_landlock_paths(&config.device_ioctl_allow_paths),
     };
     Ok((command, policy))
 }
 
-fn explain_landlock_path(path: &std::ffi::CStr) -> String {
-    escape_bytes(path.to_bytes())
+fn explain_landlock_paths(paths: &[PinnedPath]) -> Vec<String> {
+    paths.iter().map(|path| escape_path(path.path())).collect()
+}
+
+fn log_landlock_policy(config: &LandlockConfig) {
+    logging::debug(format_args!(
+        "landlock policy prepared: warn_only={}, auto_allow_dev={}, writable_dirs={}, bind_tcp_ports={}, connect_tcp_ports={}, scope_signals={}, scope_abstract_unix={}, exec_allow_paths={}, device_ioctl_allow_paths={}",
+        config.warn_only,
+        config.dev_dir.is_some(),
+        config.writable_dirs.len(),
+        config.bind_tcp_ports.len(),
+        config.connect_tcp_ports.len(),
+        config.scope_signals,
+        config.scope_abstract_unix,
+        config.exec_allow_paths.len(),
+        config.device_ioctl_allow_paths.len()
+    ));
+    for (label, paths) in [
+        ("write allow dir", &config.writable_dirs),
+        ("exec allow path", &config.exec_allow_paths),
+        ("device ioctl allow path", &config.device_ioctl_allow_paths),
+    ] {
+        for path in paths {
+            logging::debug(format_args!("{label}: {}", path.as_bytes().escape_ascii()));
+        }
+    }
+    for (direction, ports) in [
+        ("bind", &config.bind_tcp_ports),
+        ("connect", &config.connect_tcp_ports),
+    ] {
+        for port in ports {
+            logging::debug(format_args!("{direction} TCP allow port: {port}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -313,12 +313,12 @@ fn build_landlock_config_for_args(
             if path == dev || dir.path() == dev {
                 auto_allow_dev = false;
             }
-            writable_dirs.insert(dir.as_c_str().to_bytes().to_vec(), dir);
+            writable_dirs.insert(dir.as_bytes().to_vec(), dir);
         }
     }
 
     if exec_requested {
-        let mut context = ExecContext::inherited();
+        let mut context = ExecContext::from_env(std::env::vars_os());
         if let Some(program) = effective_cmd.first() {
             context.insert_exec_path(&mut exec_allow, ExecAllowMode::Auto, program)?;
         }
@@ -372,20 +372,13 @@ fn distinct_path_options(paths: &[String]) -> impl Iterator<Item = &str> {
 }
 
 fn unique_ports(option: &str, raw_ports: &[u16]) -> Result<Vec<u16>> {
+    let mut ports = Vec::with_capacity(raw_ports.len());
     for &port in raw_ports {
-        if port == 0 {
-            return Err(Error::usage(format!(
-                "invalid value for {option}: 0 (expected 1-65535)"
-            )));
-        }
+        ports.push(validate_port(option, port).map_err(Error::usage)?);
     }
-
-    Ok(raw_ports
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect())
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
 }
 
 fn landlock_path_option<'a>(option: &str, raw: &'a str) -> Result<&'a str> {
@@ -438,18 +431,11 @@ struct ExecContext {
 }
 
 impl ExecContext {
-    fn inherited() -> Self {
-        #[allow(unused_mut)]
-        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-        #[cfg(test)]
-        match test_exec_search_path_override() {
-            ExecSearchPathOverride::Inherit => {}
-            ExecSearchPathOverride::Value(path) => {
-                environment.insert("PATH".into(), path);
-            }
-            ExecSearchPathOverride::Default => {
-                environment.remove(std::ffi::OsStr::new("PATH"));
-            }
+    fn from_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let mut environment = BTreeMap::new();
+        // Match getenv/execvp when the launcher supplied duplicate entries.
+        for (name, value) in vars {
+            environment.entry(name).or_insert(value);
         }
         Self {
             environment: Rc::new(environment),
@@ -586,10 +572,7 @@ fn insert_resolved_exec_path(
     // Pin the executable even when optional interpreter discovery fails. This
     // applies equally to absolute main commands and PATH candidates; explicitly
     // listed files still require successful inspection.
-    unique.insert(
-        resolved.canonical.as_os_str().as_bytes().to_vec(),
-        resolved.pinned,
-    );
+    unique.insert(resolved.pinned.as_bytes().to_vec(), resolved.pinned);
     let discovery = (|| {
         if let Some(interpreter) = interpreter? {
             insert_exec_interpreter(unique, interpreter, visited, mode, context)?;
@@ -704,7 +687,7 @@ fn insert_landlock_device_ioctl_path(unique: &mut PinnedPaths, raw: &str) -> Res
             escape_path(path.path())
         );
     }
-    unique.insert(path.as_c_str().to_bytes().to_vec(), path);
+    unique.insert(path.as_bytes().to_vec(), path);
     Ok(())
 }
 
@@ -802,11 +785,6 @@ fn executable_paths_in_search_path(
         }
     }
     candidates
-}
-
-#[cfg(test)]
-fn test_exec_search_path_override() -> ExecSearchPathOverride {
-    TEST_EXEC_SEARCH_PATH.with(|path| path.borrow().clone())
 }
 
 const MUSL_EXEC_PATH: &str = "/usr/local/bin:/bin:/usr/bin";
@@ -959,7 +937,7 @@ impl ExecInterpreter {
             Self::ShebangCandidate { path, argument } => {
                 let mut paths = vec![path.to_string_lossy().into_owned()];
                 if is_env_interpreter(path.as_os_str().as_bytes()) {
-                    let inherited = ExecContext::inherited();
+                    let inherited = ExecContext::from_env([]);
                     match parse_env_argument(&argument, &inherited, None) {
                         Ok(Some(command)) => paths.extend(command.into_display_paths(&inherited)),
                         Ok(None) => {}
@@ -1108,8 +1086,8 @@ struct EnvShebangOptions {
     invalid_signal_disposition: bool,
 }
 
-enum EnvSplitExpansion {
-    Value(String),
+enum EnvSplitExpansion<'a> {
+    Value(&'a str),
     Unset,
 }
 
@@ -1263,7 +1241,7 @@ fn split_env_split_string(raw: &str, context: &ExecContext) -> Option<Vec<String
         if quote != Some('\'') && ch == '$' {
             match expand_env_split_variable(raw, &mut idx, context)? {
                 EnvSplitExpansion::Value(value) => {
-                    current.push_str(&value);
+                    current.push_str(value);
                     in_field = true;
                 }
                 EnvSplitExpansion::Unset => {}
@@ -1308,11 +1286,11 @@ fn split_env_split_string(raw: &str, context: &ExecContext) -> Option<Vec<String
     Some(fields)
 }
 
-fn expand_env_split_variable(
+fn expand_env_split_variable<'a>(
     raw: &str,
     idx: &mut usize,
-    context: &ExecContext,
-) -> Option<EnvSplitExpansion> {
+    context: &'a ExecContext,
+) -> Option<EnvSplitExpansion<'a>> {
     if !raw[*idx..].starts_with('{') {
         return None;
     }
@@ -1324,7 +1302,7 @@ fn expand_env_split_variable(
     }
     *idx = name_end + 1;
     Some(match context.environment.get(std::ffi::OsStr::new(name)) {
-        Some(value) => EnvSplitExpansion::Value(value.clone().into_string().ok()?),
+        Some(value) => EnvSplitExpansion::Value(value.to_str()?),
         None => EnvSplitExpansion::Unset,
     })
 }
@@ -1939,6 +1917,7 @@ enum Shutdown {
     Running,
     External,
     Timed(ShutdownDeadline),
+    SecondStop,
     KillSent,
 }
 
@@ -1949,13 +1928,17 @@ impl Shutdown {
                 None => Self::External,
                 Some(ms) => Self::Timed(ShutdownDeadline::after(Instant::now(), ms)),
             },
-            Self::Timed(_) => Self::Timed(ShutdownDeadline::At(Instant::now())),
-            Self::External | Self::KillSent => self,
+            Self::Timed(_) => Self::SecondStop,
+            Self::External | Self::SecondStop | Self::KillSent => self,
         }
     }
 
-    fn expired(self) -> bool {
-        matches!(self, Self::Timed(deadline) if deadline.expired())
+    fn escalation_reason(self) -> Option<&'static str> {
+        match self {
+            Self::SecondStop => Some("second stop signal"),
+            Self::Timed(deadline) if deadline.expired() => Some("grace period expired"),
+            _ => None,
+        }
     }
 }
 
@@ -1991,46 +1974,6 @@ impl ShutdownReport {
             logging::info(message);
         }
     }
-}
-
-fn supervise_child(
-    cli: &Cli,
-    child_pid: Pid,
-    use_pgroup: bool,
-    signal_fd: &mut SignalFd,
-    terminal_job: Option<&mut TerminalJob>,
-    exec_status: Option<&ExecStatus>,
-) -> Result<i32> {
-    let mut report = ShutdownReport::default();
-    let result = supervise_child_inner(
-        cli,
-        child_pid,
-        use_pgroup,
-        signal_fd,
-        &mut report,
-        terminal_job,
-    );
-    let (status, exited_at) = result.inspect_err(|_| {
-        if report.main_exit.is_none() {
-            // Until reaped, the child reserves its PID and initial group ID.
-            cleanup_failed_supervision(child_pid, use_pgroup);
-        }
-        if use_pgroup {
-            cleanup_failed_process_group(child_pid);
-        }
-    })?;
-    let code = if exec_status.is_some_and(ExecStatus::can_remap) {
-        compute_exit_code(status, &cli.remap_exit)
-    } else {
-        status
-    };
-    logging::info(format_args!(
-        "exiting with {code}; cleanup={} ms, reaped_secondary={}, sigkill_sent={}",
-        exited_at.elapsed().as_millis(),
-        report.reaped_secondary,
-        report.sigkill_sent
-    ));
-    Ok(code)
 }
 
 fn cleanup_failed_supervision(child_pid: Pid, use_pgroup: bool) {
@@ -2101,16 +2044,16 @@ fn cleanup_failed_process_group(child_pgid: Pid) {
     }
 }
 
-fn supervise_child_inner(
+fn supervise_child(
     cli: &Cli,
     child_pid: Pid,
     use_pgroup: bool,
     signal_fd: &mut SignalFd,
     report: &mut ShutdownReport,
     mut terminal_job: Option<&mut TerminalJob>,
-) -> Result<(i32, Instant)> {
+) -> Result<(i32, Duration)> {
     let mut shutdown = Shutdown::Running;
-    let main_exit = loop {
+    let (status, exited_at) = loop {
         if let Some(tty) = terminal_job.as_deref_mut() {
             tty.release_child_when_ready(signal_fd)?;
         }
@@ -2151,7 +2094,7 @@ fn supervise_child_inner(
                         shutdown = shutdown.on_termination_signal(cli.grace_ms);
                     }
                 }
-                if report.main_exit.is_some() || shutdown.expired() {
+                if report.main_exit.is_some() || shutdown.escalation_reason().is_some() {
                     break;
                 }
             }
@@ -2159,8 +2102,8 @@ fn supervise_child_inner(
         if let Some(exit) = report.main_exit {
             break exit;
         }
-        if shutdown.expired() {
-            logging::info(format_args!("grace period expired; sending SIGKILL"));
+        if let Some(reason) = shutdown.escalation_reason() {
+            logging::info(format_args!("{reason}; sending SIGKILL"));
             report.sigkill_sent =
                 forward_to_main_child(use_pgroup, child_pid, SIGKILL as libc::c_int, None, false);
             shutdown = Shutdown::KillSent;
@@ -2206,7 +2149,7 @@ fn supervise_child_inner(
     let now = Instant::now();
     let cleanup_deadline = match shutdown {
         Shutdown::Timed(deadline) => deadline,
-        Shutdown::KillSent => ShutdownDeadline::At(now),
+        Shutdown::SecondStop | Shutdown::KillSent => ShutdownDeadline::At(now),
         // Exiting as PID 1 would kill adopted workers still draining in the namespace.
         Shutdown::External if use_pgroup || sys::current_process_id().as_raw() == 1 => {
             ShutdownDeadline::Never
@@ -2214,9 +2157,11 @@ fn supervise_child_inner(
         Shutdown::Running | Shutdown::External => ShutdownDeadline::after(now, cleanup_ms),
     };
     // On natural exit the group still needs its first stop signal.
-    if use_pgroup && shutdown == Shutdown::Running {
-        logging::info(format_args!("sending SIGTERM to PGID {child_pid}"));
-        send_signal(true, child_pid, SIGTERM as libc::c_int);
+    if use_pgroup
+        && shutdown == Shutdown::Running
+        && send_signal(true, child_pid, SIGTERM as libc::c_int)
+    {
+        logging::info(format_args!("sent SIGTERM to PGID {child_pid}"));
     }
     let done = wait_for_cleanup(
         child_pid,
@@ -2248,7 +2193,7 @@ fn supervise_child_inner(
         }
     }
 
-    Ok(main_exit)
+    Ok((status, exited_at.elapsed()))
 }
 
 fn forward_to_main_child(
@@ -2418,7 +2363,7 @@ fn wait_for_cleanup(
     report: &mut ShutdownReport,
 ) -> Result<bool> {
     loop {
-        let mut terminate = false;
+        let mut interrupted = false;
         // Bound each batch so a continuous stream cannot postpone cleanup.
         let mut budget = SIGNAL_BATCH_LIMIT;
         while let Some(info) = read_forwardable_signal(signal_fd, &mut budget)? {
@@ -2430,14 +2375,12 @@ fn wait_for_cleanup(
                 continue;
             }
             let stop = is_termination_signal(cli, sig);
-            forward_during_cleanup(
-                use_pgroup,
-                child_pid,
-                sig,
-                stop && report.record_first_stop(),
-            );
-            terminate |= stop;
-            if (interruptible && terminate) || deadline.expired() {
+            let first_stop = stop && report.record_first_stop();
+            forward_during_cleanup(use_pgroup, child_pid, sig, first_stop);
+            // Natural exit already signals the group. Without -g, the first
+            // stop must still give adopted workers the remaining grace time.
+            interrupted = interruptible && stop && (use_pgroup || !first_stop);
+            if interrupted || deadline.expired() {
                 break;
             }
         }
@@ -2452,7 +2395,7 @@ fn wait_for_cleanup(
             return Ok(true);
         }
         let remaining = deadline.remaining(Instant::now());
-        if (interruptible && terminate) || remaining.is_zero() {
+        if interrupted || remaining.is_zero() {
             return Ok(false);
         }
         // Only a group can contain processes whose exit won't wake our signalfd.
@@ -2488,97 +2431,7 @@ fn reap_available_children(warn_on_reap: bool, report: &mut ShutdownReport) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    };
-
-    struct EnvVarGuard {
-        name: String,
-        original: Option<OsString>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl EnvVarGuard {
-        fn set(name: impl Into<String>, value: OsString) -> Self {
-            Self::replace(name, Some(value))
-        }
-
-        fn unset(name: impl Into<String>) -> Self {
-            Self::replace(name, None)
-        }
-
-        fn replace(name: impl Into<String>, value: Option<OsString>) -> Self {
-            static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let lock = ENV_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("environment lock poisoned");
-            let name = name.into();
-            let original = std::env::var_os(&name);
-            match value {
-                Some(value) => unsafe {
-                    std::env::set_var(&name, value);
-                },
-                None => unsafe {
-                    std::env::remove_var(&name);
-                },
-            }
-            Self {
-                name,
-                original,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match self.original.take() {
-                Some(value) => unsafe {
-                    std::env::set_var(&self.name, value);
-                },
-                None => unsafe {
-                    std::env::remove_var(&self.name);
-                },
-            }
-        }
-    }
-
-    struct PathEnvGuard {
-        original: ExecSearchPathOverride,
-    }
-
-    impl PathEnvGuard {
-        fn set(value: OsString) -> Self {
-            Self::replace(ExecSearchPathOverride::Value(value))
-        }
-
-        fn unset() -> Self {
-            Self::replace(ExecSearchPathOverride::Default)
-        }
-
-        fn replace(value: ExecSearchPathOverride) -> Self {
-            let original = TEST_EXEC_SEARCH_PATH.with(|path| path.replace(value));
-            Self { original }
-        }
-    }
-
-    impl Drop for PathEnvGuard {
-        fn drop(&mut self) {
-            let original = std::mem::replace(&mut self.original, ExecSearchPathOverride::Inherit);
-            TEST_EXEC_SEARCH_PATH.with(|path| {
-                let _ = path.replace(original);
-            });
-        }
-    }
-
-    pub(super) fn unique_env_name(prefix: &str) -> String {
-        static NEXT_ENV_ID: AtomicU64 = AtomicU64::new(0);
-
-        let id = NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed);
-        format!("TINO_TEST_{prefix}_{}_{id}", std::process::id())
-    }
+    use crate::platform::{test_dir, unique_test_name};
 
     #[test]
     fn signal_lookup_accepts_variants_with_or_without_prefix() {
@@ -2649,17 +2502,18 @@ mod tests {
     fn build_landlock_config_rejects_manual_zero_tcp_ports() {
         for cli in [
             Cli {
-                bind_tcp_allow: vec![0],
+                bind_tcp_allow: vec![80, 0],
                 ..Cli::default()
             },
             Cli {
-                connect_tcp_allow: vec![0],
+                connect_tcp_allow: vec![443, 0],
                 ..Cli::default()
             },
         ] {
             let Err(err) = build_landlock_config(&cli) else {
                 panic!("zero TCP port must fail");
             };
+            assert_eq!(err.exit_code(), 2);
             let message = format!("{err:#}");
 
             assert!(
@@ -2750,18 +2604,8 @@ mod tests {
     #[test]
     fn exec_allow_symlink_stores_only_canonical_target() {
         use std::os::unix::fs::symlink;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-exec-allow-symlink-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create symlink test dir");
+        let root = test_dir("exec-allow-symlink");
         let target = root.join("target");
         let link = root.join("link");
         std::fs::write(&target, b"not-an-elf\n").expect("write target");
@@ -2777,42 +2621,36 @@ mod tests {
         let allowed = config
             .exec_allow_paths
             .iter()
-            .map(|path| path.as_c_str().to_string_lossy().into_owned())
+            .map(|path| path.path().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
         assert_eq!(
             allowed,
             vec![target.canonicalize().unwrap().display().to_string()]
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn landlock_explain_preserves_non_utf8_canonical_paths() {
         use std::os::unix::fs::symlink;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-landlock-explain-nonutf8-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create non-UTF-8 explain root");
+        let root = test_dir("landlock-explain-nonutf8");
         let target = root.join(OsString::from_vec(vec![b't', b'a', 0xff]));
         let link = root.join("link");
         std::fs::create_dir_all(&target).expect("create non-UTF-8 target");
         symlink(&target, &link).expect("create symlink");
 
+        let paths = vec![link.to_str().expect("link path is UTF-8").to_owned()];
         let cli = Cli {
-            write_allow: vec![link.to_str().expect("link path is UTF-8").into()],
+            write_allow: paths.clone(),
+            exec_allow: paths.clone(),
+            device_ioctl_allow: paths,
             ..Cli::default()
         };
         let (_, explain) = explain_config(&cli).expect("explain landlock config");
 
+        assert_eq!(explain.exec_allow_paths, explain.writable_dirs);
+        assert_eq!(explain.device_ioctl_allow_paths, explain.writable_dirs);
         assert_eq!(explain.writable_dirs.len(), 1);
         assert!(
             explain.writable_dirs[0].contains(r"\xff"),
@@ -2824,24 +2662,13 @@ mod tests {
             "explain output must not use lossy replacement characters: {:?}",
             explain.writable_dirs
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn exec_allow_non_executable_file_skips_interpreter_probe() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-exec-allow-nonexec-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create non-exec test dir");
+        let root = test_dir("exec-allow-nonexec");
         let path = root.join("not-executable");
         let mut bytes = minimal_elf64();
         bytes[54..56].copy_from_slice(&1u16.to_le_bytes());
@@ -2860,14 +2687,13 @@ mod tests {
             .expect("non-executable exec allow path should not be probed as ELF")
             .expect("exec allow config");
         assert_eq!(config.exec_allow_paths.len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_skips_missing_program() {
         let mut unique = PinnedPaths::new();
 
-        ExecContext::inherited()
+        ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Auto,
@@ -2881,18 +2707,8 @@ mod tests {
     #[test]
     fn main_exec_auto_allow_skips_non_executable_program_paths() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-nonexec-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create non-exec main test dir");
+        let root = test_dir("main-exec-nonexec");
         let directory = root.join("directory");
         let file = root.join("file");
         let fifo = root.join("fifo");
@@ -2908,7 +2724,7 @@ mod tests {
 
         for path in [&directory, &file, &fifo] {
             let mut unique = PinnedPaths::new();
-            ExecContext::inherited()
+            ExecContext::from_env([])
                 .insert_exec_path(&mut unique, ExecAllowMode::Auto, &path.to_string_lossy())
                 .expect("non-executable main path should be left to execvp");
 
@@ -2917,23 +2733,11 @@ mod tests {
                 "auto main exec allowlist must not broaden for {path:?}: {unique:?}"
             );
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_still_accepts_directory_paths() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-dir-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create explicit exec directory");
+        let root = test_dir("explicit-exec-dir");
 
         let cli = Cli {
             exec_allow: vec![root.to_string_lossy().into_owned()],
@@ -2945,29 +2749,20 @@ mod tests {
         let allowed = config
             .exec_allow_paths
             .iter()
-            .map(|path| path.as_c_str().to_string_lossy().into_owned())
+            .map(|path| path.path().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
         assert_eq!(
             allowed,
             vec![root.canonicalize().unwrap().display().to_string()]
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn landlock_config_reuses_resolved_command_for_auto_exec_allow() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir()
-            .join(format!("tino-resolved-exec-{}-{nanos}", std::process::id(),));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create resolved exec test dir");
+        let root = test_dir("resolved-exec");
         let program = root.join("program");
         let helper = root.join("helper");
         for path in [&program, &helper] {
@@ -2993,7 +2788,7 @@ mod tests {
         let allowed = config
             .exec_allow_paths
             .iter()
-            .map(|path| path.as_c_str().to_string_lossy().into_owned())
+            .map(|path| path.path().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
         assert!(
@@ -3004,28 +2799,14 @@ mod tests {
             allowed.contains(&helper.canonicalize().unwrap().display().to_string()),
             "explicit helper should still be allowed: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_skips_missing_env_shebang_command() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let missing = format!(
-            "definitely-missing-tino-interpreter-{}-{nanos}",
-            std::process::id()
-        );
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-missing-env-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create env shebang test dir");
+        let missing = unique_test_name("missing-interpreter");
+        let root = test_dir("main-exec-missing-env");
         let script = root.join("script");
         std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
             .expect("write env shebang script");
@@ -3036,7 +2817,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod env shebang script");
 
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        ExecContext::from_env([])
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("missing shebang command should be left to child execution");
         let allowed = unique
@@ -3052,24 +2833,13 @@ mod tests {
             allowed.iter().all(|path| !path.contains(&missing)),
             "missing env shebang command must not be resolved from an unrelated path: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_skips_invalid_utf8_env_shebang_argument() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-invalid-env-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create invalid env shebang test dir");
+        let root = test_dir("main-exec-invalid-env");
         let script = root.join("script");
         std::fs::write(&script, b"#!/usr/bin/env python\xff\n")
             .expect("write invalid env shebang script");
@@ -3080,7 +2850,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod invalid env shebang script");
 
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        ExecContext::from_env([])
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("invalid env shebang argument should be left to child execution");
         let allowed = unique
@@ -3092,22 +2862,13 @@ mod tests {
             allowed.contains(&script.canonicalize().unwrap().display().to_string()),
             "script itself must still be auto-allowed: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_shebang_path_assignment() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-env-path-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("main-exec-env-path");
         let parent_path_dir = root.join("parent-path");
         let shebang_path_dir = root.join("shebang-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
@@ -3135,9 +2896,9 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).expect("chmod env PATH shebang script");
 
-        let _path = PathEnvGuard::set(parent_path_dir.as_os_str().to_os_string());
+        let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        context
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("missing shebang PATH command should not fall back to parent PATH");
         let allowed = unique
@@ -3149,22 +2910,13 @@ mod tests {
             !allowed.contains(&parent_tool.canonicalize().unwrap().display().to_string()),
             "shebang PATH must not fall back to parent PATH: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_unset_path() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-env-unset-path-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("main-exec-env-unset-path");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join("python3");
@@ -3180,7 +2932,7 @@ mod tests {
             .display()
             .to_string();
 
-        let _path = PathEnvGuard::set(parent_path_dir.as_os_str().to_os_string());
+        let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         for (idx, shebang) in [
             "#!/usr/bin/env -S -u PATH python3\n",
             "#!/usr/bin/env -S -uPATH python3\n",
@@ -3199,7 +2951,7 @@ mod tests {
             std::fs::set_permissions(&script, perms).expect("chmod env unset PATH shebang script");
 
             let mut unique = PinnedPaths::new();
-            ExecContext::inherited()
+            context
                 .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
                 .expect("unset PATH shebang should not use parent PATH");
             let allowed = unique
@@ -3212,24 +2964,14 @@ mod tests {
                 "env -u PATH must not fall back to parent PATH: {allowed:?}"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_ignore_before_split() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let command = format!("tino-parent-only-tool-{}-{nanos}", std::process::id());
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-env-ignore-split-{}-{nanos}",
-            std::process::id(),
-        ));
+        let command = unique_test_name("parent-only-tool");
+        let root = test_dir("main-exec-env-ignore-split");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join(&command);
@@ -3254,9 +2996,9 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).expect("chmod env -iS shebang script");
 
-        let _path = PathEnvGuard::set(parent_path_dir.as_os_str().to_os_string());
+        let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        context
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("env -iS shebang should not use parent PATH");
         let allowed = unique
@@ -3268,22 +3010,13 @@ mod tests {
             !allowed.contains(&parent_tool),
             "env -i before -S must not fall back to parent PATH: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_chdir_for_relative_path() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-env-chdir-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("main-exec-env-chdir");
         let app_dir = root.join("app");
         let app_bin = app_dir.join("bin");
         let other_bin = root.join("bin");
@@ -3315,7 +3048,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod chdir shebang script");
 
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        ExecContext::from_env([])
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("relative shebang PATH should resolve after env --chdir");
         let allowed = unique
@@ -3331,22 +3064,13 @@ mod tests {
             !allowed.contains(&wrong_tool.canonicalize().unwrap().display().to_string()),
             "relative shebang PATH must be resolved after chdir: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_skips_directory_shebang_interpreter() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-dir-shebang-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("main-exec-dir-shebang");
         let interpreter_dir = root.join("interpreter-dir");
         std::fs::create_dir_all(&interpreter_dir).expect("create interpreter directory");
         let script = root.join("script");
@@ -3362,7 +3086,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod directory shebang script");
 
         let mut unique = PinnedPaths::new();
-        ExecContext::inherited()
+        ExecContext::from_env([])
             .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("directory shebang interpreter should be left to child execution");
         let allowed = unique
@@ -3384,22 +3108,13 @@ mod tests {
             ),
             "directory shebang interpreter must not broaden exec allowlist: {allowed:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn main_exec_auto_allow_prefers_executable_path_candidate() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-main-exec-path-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("main-exec-path");
         let first_dir = root.join("first");
         let second_dir = root.join("second");
         std::fs::create_dir_all(&first_dir).expect("create first PATH dir");
@@ -3420,66 +3135,51 @@ mod tests {
         std::fs::set_permissions(&second_tool, perms).expect("chmod second tool");
         let path = std::env::join_paths([&first_dir, &second_dir]).expect("join PATH");
 
-        let _path = PathEnvGuard::set(path);
+        let context = ExecContext::from_env([("PATH".into(), path)]);
         let mut allowed = PinnedPaths::new();
-        ExecContext::inherited()
+        context
             .insert_exec_path(&mut allowed, ExecAllowMode::Auto, "tool")
             .expect("resolve main exec candidate");
 
         assert!(!allowed.contains_key(first_tool.canonicalize().unwrap().as_os_str().as_bytes()));
         assert!(allowed.contains_key(second_tool.canonicalize().unwrap().as_os_str().as_bytes()));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn path_env_guard_is_thread_local() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn env_path_assignments_are_local_and_last_assignment_wins() {
+        let context = ExecContext::from_env([("PATH".into(), "/parent".into())]);
+        let command = env_shebang_command("-S PATH=/first PATH=/last tool", &context, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.context.search_path(OsString::new), "/last");
+        assert_eq!(context.search_path(OsString::new), "/parent");
+    }
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let command = format!("tino-thread-local-path-tool-{}-{nanos}", std::process::id());
-        let root = std::env::temp_dir().join(format!(
-            "tino-thread-local-path-{}-{nanos}",
-            std::process::id(),
-        ));
-        let bin_dir = root.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("create thread-local PATH dir");
-        let tool = bin_dir.join(&command);
-        std::fs::write(&tool, b"test tool\n").expect("write thread-local PATH tool");
-        let mut perms = std::fs::metadata(&tool)
-            .expect("stat thread-local PATH tool")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tool, perms).expect("chmod thread-local PATH tool");
-
-        let _path = PathEnvGuard::set(bin_dir.as_os_str().to_os_string());
-        let lookup = || {
-            let mut allowed = PinnedPaths::new();
-            ExecContext::inherited()
-                .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &command)
-                .unwrap();
-            allowed
-        };
-        let allowed = lookup();
-        assert!(allowed.contains_key(tool.canonicalize().unwrap().as_os_str().as_bytes()));
-        std::thread::scope(|scope| assert!(scope.spawn(lookup).join().unwrap().is_empty()));
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn exec_path_resolution_uses_first_inherited_path_like_execvp() {
+        let context = ExecContext::from_env([
+            ("PATH".into(), "/bin".into()),
+            ("PATH".into(), "/dev/null".into()),
+        ]);
+        let mut paths = PinnedPaths::new();
+        context
+            .insert_exec_path(&mut paths, ExecAllowMode::Auto, "sh")
+            .unwrap();
+        let shell = Path::new("/bin/sh").canonicalize().unwrap();
+        assert!(paths.contains_key(shell.as_os_str().as_bytes()));
     }
 
     #[test]
     fn exec_path_resolution_uses_default_path_when_path_unset() {
-        let _path = PathEnvGuard::unset();
+        let context = ExecContext::from_env([]);
 
         let shell = Path::new("/bin/sh").canonicalize().unwrap();
         let mut auto = PinnedPaths::new();
-        ExecContext::inherited()
+        context
             .insert_exec_path(&mut auto, ExecAllowMode::Auto, "sh")
             .expect("resolve main exec candidate");
         let mut explicit = PinnedPaths::new();
-        ExecContext::inherited()
+        context
             .insert_exec_path(&mut explicit, ExecAllowMode::Strict, "sh")
             .expect("resolve explicit exec allow");
 
@@ -3491,7 +3191,7 @@ mod tests {
     fn explicit_exec_allow_still_rejects_missing_program() {
         let mut unique = PinnedPaths::new();
 
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3509,7 +3209,7 @@ mod tests {
     fn explicit_exec_allow_missing_path_escapes_control_bytes() {
         let mut unique = PinnedPaths::new();
 
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3558,7 +3258,7 @@ mod tests {
     fn explicit_exec_allow_missing_path_command_escapes_control_bytes() {
         let mut unique = PinnedPaths::new();
 
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(&mut unique, ExecAllowMode::Strict, "missing-\u{1b}[31m")
             .expect_err("explicit missing exec allow command must fail");
         let message = format!("{err:#}");
@@ -3570,22 +3270,9 @@ mod tests {
     #[test]
     fn explicit_exec_allow_rejects_missing_env_shebang_command() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let missing = format!(
-            "definitely-missing-tino-interpreter-{}-{nanos}",
-            std::process::id()
-        );
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-missing-env-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create explicit env shebang test dir");
+        let missing = unique_test_name("missing-interpreter");
+        let root = test_dir("explicit-exec-missing-env");
         let script = root.join("script");
         std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
             .expect("write explicit env shebang script");
@@ -3596,7 +3283,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod explicit env shebang script");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3608,24 +3295,13 @@ mod tests {
             format!("{err:#}").contains(&missing),
             "unexpected error: {err:#}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_rejects_invalid_utf8_env_shebang_argument() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-invalid-env-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create explicit invalid env shebang test dir");
+        let root = test_dir("explicit-exec-invalid-env");
         let script = root.join("script");
         std::fs::write(&script, b"#!/usr/bin/env python\xff\n")
             .expect("write explicit invalid env shebang script");
@@ -3637,7 +3313,7 @@ mod tests {
             .expect("chmod explicit invalid env shebang script");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3649,25 +3325,14 @@ mod tests {
             format!("{err:#}").contains("env shebang argument is not valid UTF-8"),
             "unexpected error: {err:#}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_missing_env_shebang_command_escapes_control_bytes() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let missing = format!("missing-\u{1b}[31m-{nanos}");
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-missing-env-escape-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create explicit env shebang escaping test dir");
+        let missing = unique_test_name("missing-\u{1b}[31m");
+        let root = test_dir("explicit-exec-missing-env-escape");
         let script = root.join("script");
         std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
             .expect("write explicit env shebang escaping script");
@@ -3679,7 +3344,7 @@ mod tests {
             .expect("chmod explicit env shebang escaping script");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3696,22 +3361,13 @@ mod tests {
             !message.contains('\u{1b}'),
             "error must not emit raw terminal control bytes: {message}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_rejects_missing_env_path_assignment_command() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-env-path-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("explicit-exec-env-path");
         let shebang_path_dir = root.join("shebang-path");
         std::fs::create_dir_all(&shebang_path_dir).expect("create explicit shebang PATH dir");
         let script = root.join("script");
@@ -3730,7 +3386,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod explicit env PATH shebang script");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3742,23 +3398,14 @@ mod tests {
             format!("{err:#}").contains("from shebang PATH"),
             "unexpected error: {err:#}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_respects_env_ignore_before_split() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let command = format!("tino-parent-only-tool-{}-{nanos}", std::process::id());
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-exec-env-ignore-split-{}-{nanos}",
-            std::process::id(),
-        ));
+        let command = unique_test_name("parent-only-tool");
+        let root = test_dir("explicit-exec-env-ignore-split");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join(&command);
@@ -3778,9 +3425,9 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).expect("chmod env -iS shebang script");
 
-        let _path = PathEnvGuard::set(parent_path_dir.as_os_str().to_os_string());
+        let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = context
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3792,22 +3439,13 @@ mod tests {
             format!("{err:#}").contains("from shebang PATH"),
             "unexpected error: {err:#}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn explicit_exec_allow_rejects_directory_shebang_interpreter() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-explicit-dir-shebang-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("explicit-dir-shebang");
         let interpreter_dir = root.join("interpreter-dir");
         std::fs::create_dir_all(&interpreter_dir).expect("create interpreter directory");
         let script = root.join("script");
@@ -3823,7 +3461,7 @@ mod tests {
         std::fs::set_permissions(&script, perms).expect("chmod directory shebang script");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::inherited()
+        let err = ExecContext::from_env([])
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3836,7 +3474,6 @@ mod tests {
             message.contains("not an executable file"),
             "unexpected directory shebang error: {message}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3901,18 +3538,8 @@ mod tests {
     #[test]
     fn detect_exec_interpreters_reads_elf_interpreter_segment_directly() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-interpreter-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create ELF interpreter test dir");
+        let root = test_dir("elf-interpreter");
         let path = root.join("program");
         let interpreter = "/lib64/ld-linux-x86-64.so.2";
         let bytes = minimal_elf64_with_interpreter(8192, interpreter.as_bytes());
@@ -3929,25 +3556,14 @@ mod tests {
             detected,
             Some(ExecInterpreter::ElfLoader(interpreter.into()))
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_preserves_non_utf8_elf_interpreter_path() {
         use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-non-utf8-elf-interpreter-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create non-UTF-8 ELF interpreter test dir");
+        let root = test_dir("non-utf8-elf-interpreter");
         let path = root.join("program");
         let interpreter = b"/tmp/tino-ld-\xff";
         let bytes = minimal_elf64_with_interpreter(8192, interpreter);
@@ -3967,24 +3583,13 @@ mod tests {
                 OsString::from_vec(interpreter.to_vec())
             )))
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_rejects_unterminated_elf_interpreter_path() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-unterminated-elf-interpreter-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create unterminated ELF interpreter test dir");
+        let root = test_dir("unterminated-elf-interpreter");
         let path = root.join("program");
         let interpreter = b"/lib64/ld-linux-x86-64.so.2";
         let mut bytes = minimal_elf64_with_interpreter(8192, interpreter);
@@ -4001,24 +3606,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect unterminated ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_malformed_elf() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-malformed-elf-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create malformed ELF test dir");
+        let root = test_dir("malformed-elf-fallback");
         let path = root.join("program");
         std::fs::write(&path, b"\x7FELFnot really elf\n").expect("write malformed ELF fixture");
         let mut perms = std::fs::metadata(&path)
@@ -4030,7 +3624,6 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect malformed ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4085,18 +3678,8 @@ mod tests {
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_elf_without_load_segment() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-without-load-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create no-load ELF test dir");
+        let root = test_dir("elf-without-load-fallback");
         let path = root.join("program");
         std::fs::write(&path, minimal_elf64()).expect("write no-load ELF fixture");
         let mut perms = std::fs::metadata(&path)
@@ -4108,24 +3691,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect no-load ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_static_elf_without_executable_entry() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-without-exec-entry-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create invalid static ELF test dir");
+        let root = test_dir("elf-without-exec-entry-fallback");
         let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_load_segment(&mut bytes, 0x0040_0000, 1, 1, 0);
@@ -4140,24 +3712,13 @@ mod tests {
             detect_exec_interpreter(&path).expect("detect invalid static ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_overflowing_load_segment() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-overflowing-load-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create overflowing load ELF test dir");
+        let root = test_dir("elf-overflowing-load-fallback");
         let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_load_segment(&mut bytes, u64::MAX, 0, 1, 1);
@@ -4172,24 +3733,13 @@ mod tests {
             detect_exec_interpreter(&path).expect("detect overflowing load ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_keeps_valid_static_elf_without_shell_fallback() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-valid-static-elf-no-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create valid static ELF test dir");
+        let root = test_dir("valid-static-elf-no-fallback");
         let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_executable_load_segment(&mut bytes);
@@ -4203,7 +3753,6 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect static ELF");
 
         assert_eq!(interpreter, None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(any(
@@ -4220,18 +3769,8 @@ mod tests {
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_non_native_elf_machine() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-non-native-machine-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create non-native ELF test dir");
+        let root = test_dir("elf-non-native-machine-fallback");
         let path = root.join("program");
         let mut bytes = minimal_elf64();
         bytes[18..20].copy_from_slice(&0u16.to_le_bytes());
@@ -4248,24 +3787,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect non-native ELF fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_elf_with_invalid_program_header_offset() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-elf-invalid-phoff-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create invalid phoff ELF test dir");
+        let root = test_dir("elf-invalid-phoff-fallback");
         let path = root.join("program");
         let mut bytes = minimal_elf64();
         bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -4279,24 +3807,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect invalid phoff fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_text_without_shebang() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-execvp-shell-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create execvp fallback test dir");
+        let root = test_dir("execvp-shell-fallback");
         let path = root.join("script");
         std::fs::write(&path, b"echo ok\n").expect("write text executable fixture");
         let mut perms = std::fs::metadata(&path)
@@ -4308,24 +3825,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect execvp shell fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_empty_shebang() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-empty-shebang-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create empty shebang test dir");
+        let root = test_dir("empty-shebang-fallback");
         let path = root.join("script");
         std::fs::write(&path, b"#!\necho ok\n").expect("write empty shebang fixture");
         let mut perms = std::fs::metadata(&path)
@@ -4337,24 +3843,13 @@ mod tests {
         let interpreter = detect_exec_interpreter(&path).expect("detect empty shebang fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_unterminated_long_shebang() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-long-shebang-fallback-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create long shebang test dir");
+        let root = test_dir("long-shebang-fallback");
         let path = root.join("script");
         let mut bytes = b"#!/bin/sh".to_vec();
         bytes.extend(std::iter::repeat_n(b'x', LINUX_BINPRM_BUF_SIZE));
@@ -4370,24 +3865,13 @@ mod tests {
             detect_exec_interpreter(&path).expect("detect unterminated long shebang fallback");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_limits_shebang_argument_to_kernel_buffer() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-kernel-buffer-shebang-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create kernel buffer shebang test dir");
+        let root = test_dir("kernel-buffer-shebang");
         let path = root.join("script");
         let mut bytes = b"#!/bin/sh ".to_vec();
         bytes.extend(std::iter::repeat_n(b'x', LINUX_BINPRM_BUF_SIZE));
@@ -4409,7 +3893,6 @@ mod tests {
                 argument: "x".repeat(245).into(),
             })
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4435,18 +3918,8 @@ mod tests {
     #[test]
     fn detect_exec_interpreters_keeps_relative_shebang_interpreter_without_shell_fallback() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-relative-shebang-{}-{nanos}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create relative shebang test dir");
+        let root = test_dir("relative-shebang");
         let path = root.join("script");
         std::fs::write(&path, b"#!bad\necho should-not-run\n")
             .expect("write relative shebang fixture");
@@ -4464,22 +3937,13 @@ mod tests {
             Some(ExecInterpreter::Candidate(PathBuf::from("./bad"))),
             "relative shebang must not imply /bin/sh fallback"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detect_exec_interpreters_does_not_trim_carriage_return_from_shebang() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("tino-crlf-shebang-{}-{nanos}", std::process::id(),));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create CRLF shebang test dir");
+        let root = test_dir("crlf-shebang");
         let path = root.join("script");
         std::fs::write(&path, b"#!/bin/sh\r\necho should-not-run\n")
             .expect("write CRLF shebang fixture");
@@ -4496,7 +3960,6 @@ mod tests {
             Some(ExecInterpreter::Candidate(PathBuf::from("/bin/sh\r"))),
             "CR must remain part of the kernel interpreter path"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4588,8 +4051,7 @@ mod tests {
             }
         }
         let _guard = IdentityGuard;
-        let root = std::env::temp_dir().join(unique_env_name("ENV_MULTICALL"));
-        std::fs::create_dir(&root).unwrap();
+        let root = test_dir("env-multicall");
         let main = root.join("main");
         let helper = root.join("helper");
         std::fs::copy("/bin/false", &helper).unwrap();
@@ -4647,7 +4109,6 @@ mod tests {
                 );
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4680,8 +4141,7 @@ mod tests {
 
     #[test]
     fn env_shebang_dash_ends_options_and_clears_environment() {
-        let mut context = ExecContext::inherited();
-        Rc::make_mut(&mut context.environment).insert("TINO_INHERITED".into(), "present".into());
+        let context = ExecContext::from_env([("TINO_INHERITED".into(), "present".into())]);
         for (argument, expected, assigned) in [
             ("-S -- - NAME=value /bin/sh", "/bin/sh", true),
             ("-S - NAME=value /bin/sh", "/bin/sh", true),
@@ -4950,7 +4410,7 @@ mod tests {
 
     #[test]
     fn env_split_string_matches_gnu_quote_escapes() {
-        let context = ExecContext::inherited();
+        let context = ExecContext::from_env([]);
         for (raw, expected) in [
             (r"'/bin/with\'quote'", "/bin/with'quote"),
             (r"'/bin/with\\slash'", r"/bin/with\slash"),
@@ -4970,88 +4430,66 @@ mod tests {
     }
 
     #[test]
-    fn parse_shebang_exec_paths_handles_env_split_variables() {
-        let name = unique_env_name("ENV_SHEBANG_COMMAND");
-        let _env = EnvVarGuard::set(name.clone(), OsString::from("/bin/sh"));
-        let shebang = format!("#!/usr/bin/env -S ${{{name}}} -c true\n");
-        let single_quoted = format!("#!/usr/bin/env -S '${{{name}}}' -c true\n");
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(single_quoted.as_bytes()),
-            vec!["/usr/bin/env", &format!("${{{name}}}")]
-        );
+    fn env_split_variables_respect_single_quotes() {
+        let context = ExecContext::from_env([("CMD".into(), "/bin/sh".into())]);
+        for (input, expected) in [
+            ("-S ${CMD} -c true", "/bin/sh"),
+            ("-S '${CMD}' -c true", "${CMD}"),
+        ] {
+            let command = env_shebang_command(input, &context, None).unwrap().unwrap();
+            assert_eq!(command.command, expected);
+        }
     }
 
     #[test]
-    fn parse_shebang_exec_paths_expands_env_split_variables_before_environment_changes() {
-        let name = unique_env_name("ENV_SHEBANG_EARLY_EXPANDED_COMMAND");
-        let _env = EnvVarGuard::set(name.clone(), OsString::from("/bin/sh"));
-        let ignored = format!("#!/usr/bin/env -iS ${{{name}}} /bin/echo\n");
-        let unset_before_nested = format!("#!/usr/bin/env -S -u {name} -S ${{{name}}} /bin/echo\n");
-
-        // GNU env expands ${VAR} while parsing -S, before options such as -i and -u
-        // mutate the child environment.
-        assert_eq!(
-            parse_shebang_exec_paths(ignored.as_bytes()),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(unset_before_nested.as_bytes()),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
+    fn env_split_variables_expand_before_environment_changes() {
+        let context = ExecContext::from_env([("CMD".into(), "/bin/sh".into())]);
+        for input in ["-iS ${CMD} /bin/echo", "-S -u CMD -S ${CMD} /bin/echo"] {
+            let command = env_shebang_command(input, &context, None).unwrap().unwrap();
+            assert_eq!(command.command, "/bin/sh");
+            assert!(
+                !command
+                    .context
+                    .environment
+                    .contains_key(std::ffi::OsStr::new("CMD"))
+            );
+        }
     }
 
     #[test]
-    fn parse_shebang_exec_paths_omits_unset_env_split_variables() {
-        let name = unique_env_name("ENV_SHEBANG_COMMAND");
-        let _env = EnvVarGuard::unset(name.clone());
-        let shebang = format!("#!/usr/bin/env -S ${{{name}}} /bin/sh\n");
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
+    fn env_split_omits_unset_variables() {
+        let context = ExecContext::from_env([]);
+        let command = env_shebang_command("-S ${CMD} /bin/sh", &context, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.command, "/bin/sh");
     }
 
     #[test]
-    fn parse_shebang_exec_paths_preserves_empty_env_split_variables() {
-        let name = unique_env_name("ENV_SHEBANG_COMMAND");
-        let _env = EnvVarGuard::set(name.clone(), OsString::new());
-        let shebang = format!("#!/usr/bin/env -S ${{{name}}} /bin/sh\n");
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env", ""]
-        );
+    fn env_split_preserves_empty_variables() {
+        let context = ExecContext::from_env([("CMD".into(), OsString::new())]);
+        let command = env_shebang_command("-S ${CMD} /bin/sh", &context, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.command, "");
     }
 
     #[test]
-    fn parse_shebang_exec_paths_keeps_env_split_variable_values_atomic() {
-        let name = unique_env_name("ENV_SHEBANG_COMMAND");
-        let _env = EnvVarGuard::set(name.clone(), OsString::from("/bin/sh -c"));
-        let shebang = format!("#!/usr/bin/env -S ${{{name}}} true\n");
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env", "/bin/sh -c"]
-        );
+    fn env_split_keeps_variable_values_atomic() {
+        let context = ExecContext::from_env([("CMD".into(), "/bin/sh -c".into())]);
+        let command = env_shebang_command("-S ${CMD} true", &context, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.command, "/bin/sh -c");
     }
 
     #[test]
-    fn parse_shebang_exec_paths_rejects_non_utf8_env_split_variables() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let name = unique_env_name("ENV_SHEBANG_COMMAND");
-        let _env = EnvVarGuard::set(name.clone(), OsString::from_vec(vec![0xff]));
-        let shebang = format!("#!/usr/bin/env -S ${{{name}}} /bin/sh\n");
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env"]
+    fn env_split_rejects_non_utf8_variables() {
+        let context = ExecContext::from_env([("CMD".into(), OsString::from_vec(vec![0xff]))]);
+        assert!(
+            env_shebang_command("-S ${CMD} /bin/sh", &context, None)
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -5096,11 +4534,7 @@ mod tests {
 
     #[test]
     fn env_split_string_limit_counts_the_initial_split() {
-        let context = ExecContext {
-            environment: Rc::default(),
-            cwd: None,
-            shell_fallback: true,
-        };
+        let context = ExecContext::from_env([]);
         let argument = |count| format!("{}/bin/sh", "-S ".repeat(count));
         assert_eq!(
             env_shebang_command(&argument(32), &context, None)
@@ -5117,9 +4551,8 @@ mod tests {
 
     #[test]
     fn env_split_string_cycles_are_bounded() {
-        let mut context = ExecContext::inherited();
         for value in ["-S ${TINO_SPLIT_LOOP}", "--split-string=${TINO_SPLIT_LOOP}"] {
-            Rc::make_mut(&mut context.environment).insert("TINO_SPLIT_LOOP".into(), value.into());
+            let context = ExecContext::from_env([("TINO_SPLIT_LOOP".into(), value.into())]);
             assert_eq!(
                 env_shebang_command("-S ${TINO_SPLIT_LOOP}", &context, None),
                 Err("env split-string expansion exceeds 32 steps")
@@ -5129,10 +4562,10 @@ mod tests {
 
     #[test]
     fn nested_env_split_strings_keep_options_and_inherited_expansion_context() {
-        let mut context = ExecContext::inherited();
-        Rc::make_mut(&mut context.environment)
-            .insert("TINO_SPLIT_FIRST".into(), "-S ${TINO_SPLIT_SECOND}".into());
-        Rc::make_mut(&mut context.environment).insert("TINO_SPLIT_SECOND".into(), "/bin/sh".into());
+        let context = ExecContext::from_env([
+            ("TINO_SPLIT_FIRST".into(), "-S ${TINO_SPLIT_SECOND}".into()),
+            ("TINO_SPLIT_SECOND".into(), "/bin/sh".into()),
+        ]);
         let command = env_shebang_command("-S -i -C /tmp ${TINO_SPLIT_FIRST} -e", &context, None)
             .expect("bounded split expansion")
             .expect("resolved command");
@@ -5144,9 +4577,8 @@ mod tests {
     #[test]
     fn env_chdir_applies_final_option_relative_to_inherited_directory() {
         let context = ExecContext {
-            environment: Rc::default(),
             cwd: Some(PathBuf::from("/")),
-            shell_fallback: true,
+            ..ExecContext::from_env([])
         };
         let command = env_shebang_command("-S -C missing -C tmp /bin/sh", &context, None)
             .unwrap()
@@ -5162,16 +4594,8 @@ mod tests {
     #[test]
     fn parse_shebang_exec_paths_uses_env_path_assignment() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-env-shebang-path-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("env-shebang-path");
         let bin_dir = root.join("bin");
         std::fs::create_dir_all(&bin_dir).expect("create env PATH dir");
         let tool = bin_dir.join("python3");
@@ -5199,8 +4623,6 @@ mod tests {
             parse_shebang_exec_paths(after_double_dash.as_bytes()),
             vec!["/usr/bin/env".to_string(), tool.display().to_string()]
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5218,16 +4640,8 @@ mod tests {
     #[test]
     fn parse_shebang_exec_paths_uses_env_chdir_for_relative_path() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "tino-env-shebang-chdir-{}-{nanos}",
-            std::process::id(),
-        ));
+        let root = test_dir("env-shebang-chdir");
         let app_dir = root.join("app");
         let bin_dir = app_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).expect("create chdir PATH dir");
@@ -5265,7 +4679,6 @@ mod tests {
             parse_shebang_exec_paths(inline_long.as_bytes()),
             vec!["/usr/bin/env".to_string(), tool.display().to_string()]
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn minimal_elf64() -> Vec<u8> {

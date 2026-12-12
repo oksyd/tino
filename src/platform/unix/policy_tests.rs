@@ -1,26 +1,7 @@
 use super::*;
+use crate::platform::test_dir;
 use std::os::unix::fs::symlink;
 use std::process::{Command, Stdio};
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(super::tests::unique_env_name("PINNED_POLICY"));
-        std::fs::create_dir(&path).expect("create policy fixture");
-        Self(path)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn require_abi(version: u32) -> bool {
     let available = landlock::query_abi_version()
@@ -38,6 +19,7 @@ fn run_policy(config: &LandlockConfig, args: &[&str]) -> i32 {
     let mask = SigSet::thread_get_mask().expect("read test signal mask");
     let signals = ChildSignals {
         mask: &mask,
+        supervisor_fd: SignalFd::new(&mask).unwrap(),
         ignore_sigchld: false,
         pdeath: None,
     };
@@ -76,7 +58,7 @@ fn write_rules_keep_validated_directory_after_symlink_replacement() {
     if !require_abi(3) {
         return;
     }
-    let root = Fixture::new();
+    let root = test_dir("pinned-policy");
     let allowed = root.join("allowed");
     let saved = root.join("saved");
     let outside = root.join("outside");
@@ -113,7 +95,7 @@ fn exec_rules_keep_validated_file_after_symlink_replacement() {
     if !require_abi(1) {
         return;
     }
-    let root = Fixture::new();
+    let root = test_dir("pinned-policy");
     let allowed = root.join("allowed");
     let saved = root.join("saved");
     let outside = root.join("outside");
@@ -153,11 +135,10 @@ fn disappearing_exec_candidates_do_not_disable_execution_restrictions() {
     if !require_abi(3) {
         return;
     }
-    let root = Fixture::new();
+    let root = test_dir("pinned-policy");
     let candidate = root.join("allowed");
     std::fs::copy("/bin/true", &candidate).unwrap();
-    let mut context = ExecContext::inherited();
-    Rc::make_mut(&mut context.environment).insert("PATH".into(), root.0.as_os_str().to_owned());
+    let context = ExecContext::from_env([("PATH".into(), root.as_os_str().to_owned())]);
     let candidates = executable_paths_in_search_path(
         "allowed",
         &context.search_path(default_exec_search_path),
@@ -210,7 +191,7 @@ fn ioctl_rules_do_not_follow_directory_replaced_with_dev_symlink() {
     {
         return;
     }
-    let root = Fixture::new();
+    let root = test_dir("pinned-policy");
     let allowed = root.join("allowed");
     std::fs::create_dir(&allowed).unwrap();
     let cli = Cli {
@@ -245,7 +226,7 @@ sys.exit(0)
 
 #[test]
 fn interpreter_discovery_reads_validated_inode_after_replacement() {
-    let root = Fixture::new();
+    let root = test_dir("pinned-policy");
     let script = root.join("script");
     std::fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
     let pinned = PinnedPath::open(&script, PathRuleKind::Any).unwrap();

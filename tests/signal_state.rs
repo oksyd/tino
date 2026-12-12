@@ -72,19 +72,11 @@ mod linux {
 
     fn exec_failure_preserves_status_with_broken_stderr() {
         for (program, expected) in [("/tino-command-that-does-not-exist", 127), ("/", 126)] {
-            let mut pipe_fds = [0; 2];
-            // SAFETY: pipe_fds points to storage for two newly owned descriptors.
-            assert_eq!(
-                unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
-                0
-            );
-            // SAFETY: each descriptor is freshly allocated and has a single owner.
-            let reader = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-            let writer = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+            let (reader, writer) = std::io::pipe().unwrap();
             drop(reader);
             let mut child = Command::new(env!("CARGO_BIN_EXE_tino"))
                 .args(["--no-config", "-e", &expected.to_string(), "--", program])
-                .stderr(Stdio::from(writer))
+                .stderr(writer)
                 .spawn()
                 .expect("launch tino with closed stderr reader");
             assert_eq!(
@@ -93,6 +85,38 @@ mod linux {
                 "{program}"
             );
         }
+    }
+
+    fn terminal_diagnostics_under_write_restriction() {
+        let (master, slave) = open_pty();
+        let run = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tino"));
+            command.args(["--no-config", "--write-restrict", "--write-no-dev"]);
+            if std::env::var_os("TINO_TEST_REQUIRE_LANDLOCK").is_none() {
+                command.arg("--restrict-warn-only");
+            }
+            command
+                .arg("--")
+                .args(args)
+                .stderr(slave.try_clone().unwrap());
+            command.status().unwrap().code()
+        };
+        // Preparing diagnostics must leave SIGPIPE unblocked across exec.
+        assert_eq!(
+            run(&["/bin/sh", "-c", "kill -PIPE $$; exit 42"]),
+            Some(128 + libc::SIGPIPE)
+        );
+        assert_eq!(run(&["/tino-command-that-does-not-exist"]), Some(127));
+        drop(slave);
+        // The PTY master returns EIO after the last slave closes.
+        let log = BufReader::new(master)
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        assert!(
+            log.iter().any(|line| line.contains("file not found")),
+            "{log:?}"
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -285,6 +309,16 @@ mod linux {
                     1,
                 ),
                 (&["--", "/tino-command-that-does-not-exist"], 127),
+                (
+                    &[
+                        "--write-restrict",
+                        "--write-no-dev",
+                        "--restrict-warn-only",
+                        "--",
+                        "/tino-command-that-does-not-exist",
+                    ],
+                    127,
+                ),
                 (&["--", "/"], 126),
             ];
             for &(args, expected) in cases {
@@ -625,9 +659,17 @@ mod linux {
         for mode in ["restore", "supervision", "already-enabled"] {
             let mut probe = Command::new(std::env::current_exe().unwrap())
                 .args(["subreaper-restore-failure-probe", mode])
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            assert!(wait_with_timeout(&mut probe).success(), "{mode}");
+            let status = wait_with_timeout(&mut probe);
+            let log = std::io::read_to_string(probe.stderr.take().unwrap()).unwrap();
+            assert!(status.success(), "{mode}: {log}");
+            assert_eq!(
+                log.contains("exiting with 37"),
+                mode == "already-enabled",
+                "{mode}: {log}"
+            );
         }
     }
 
@@ -774,6 +816,7 @@ mod linux {
             "tino",
             "--no-config",
             "-s",
+            "-v",
             "--",
             "/bin/sh",
             "-c",
@@ -2228,6 +2271,14 @@ mod linux {
         }
         let mut shell = command.spawn().unwrap();
         expect("prompt");
+        // Tino's own diagnostics must not suspend a completed background job.
+        writeln!(
+            master,
+            r#"stty tostop || exit 1; "$TINO" --no-config -v -- /bin/true & wait $!; echo "status=$?"; stty -tostop"#
+        )
+        .unwrap();
+        expect("status=0");
+        expect("prompt");
         let pipeline = r#"cat | "$TINO" --no-config -g -- sh -c 'echo ready; exec cat'"#;
         writeln!(master, "{pipeline}").unwrap();
         expect("ready");
@@ -2859,15 +2910,14 @@ mod linux {
     }
 
     fn library_restores_sigchld_disposition() {
-        const PROBE_ENV: &str = "TINO_TEST_SIGCHLD_RESTORE_PROBE";
-        if std::env::var_os(PROBE_ENV).is_none() {
-            let mut command = Command::new(std::env::current_exe().expect("test executable"));
-            command.arg("sigchld-probe").env(PROBE_ENV, "1");
-            let mut child = command.spawn().expect("launch signal state probe");
-            assert!(wait_with_timeout(&mut child).success());
-            return;
-        }
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("sigchld-probe")
+            .spawn()
+            .expect("launch signal state probe");
+        assert!(wait_with_timeout(&mut child).success());
+    }
 
+    fn sigchld_probe() {
         for (handler, flags) in [
             (libc::SIG_IGN, 0),
             (libc::SIG_DFL, libc::SA_NOCLDWAIT | libc::SA_NOCLDSTOP),
@@ -3060,10 +3110,9 @@ mod linux {
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
             unsafe { OwnedFd::from_raw_fd(fd) }
         } else {
-            let mut fds = [0; 2];
-            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-            drop(unsafe { OwnedFd::from_raw_fd(fds[0]) });
-            unsafe { OwnedFd::from_raw_fd(fds[1]) }
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            OwnedFd::from(writer)
         };
         assert_eq!(
             unsafe { libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) },
@@ -3165,7 +3214,7 @@ mod linux {
     }
 
     pub(super) fn run() {
-        let tests: [(&str, fn()); 34] = [
+        let tests: [(&str, fn()); _] = [
             (
                 "main_child_receives_stop_when_group_delivery_fails",
                 main_child_receives_stop_when_group_delivery_fails,
@@ -3201,6 +3250,10 @@ mod linux {
             (
                 "exec_failure_preserves_status_with_broken_stderr",
                 exec_failure_preserves_status_with_broken_stderr,
+            ),
+            (
+                "terminal_diagnostics_under_write_restriction",
+                terminal_diagnostics_under_write_restriction,
             ),
             (
                 "diagnostics_preserve_status_with_file_size_limit",
@@ -3483,7 +3536,7 @@ mod linux {
                 return;
             }
             Some("sigchld-probe") => {
-                library_restores_sigchld_disposition();
+                sigchld_probe();
                 return;
             }
             Some("thread-probe") => {

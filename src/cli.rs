@@ -71,14 +71,14 @@ impl WritePreset {
         }
     }
 
-    fn parse(raw: &str) -> Result<Self, CliParseError> {
+    fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "tmp" => Ok(Self::Tmp),
             "runtime" => Ok(Self::Runtime),
-            _ => Err(CliParseError::message(format!(
+            _ => Err(format!(
                 "invalid value for --write-preset: {} (expected tmp or runtime)",
                 escape_str(raw)
-            ))),
+            )),
         }
     }
 }
@@ -517,45 +517,31 @@ impl Cli {
                 });
             }
 
-            let flag_slot = match arg {
-                Arg::Short('s') | Arg::Long("subreaper") => Some(&mut cli.subreaper),
-                Arg::Short('w') | Arg::Long("warn-on-reap") => Some(&mut cli.warn_on_reap),
-                Arg::Short('g') | Arg::Long("pgroup-kill") => Some(&mut cli.pgroup_kill),
-                Arg::Long("write-restrict") => Some(&mut cli.write_restrict),
-                Arg::Long("restrict-warn-only") => Some(&mut cli.restrict_warn_only),
-                Arg::Long("write-no-dev") => Some(&mut cli.write_no_dev),
-                Arg::Long("scope-signals") => Some(&mut cli.scope_signals),
-                Arg::Long("scope-abstract-unix") => Some(&mut cli.scope_abstract_unix),
-                Arg::Long("expand-env") => Some(&mut cli.expand_env),
-                Arg::Long("explain") => Some(&mut cli.explain),
-                Arg::Long("print-config") => Some(&mut cli.print_config),
-                Arg::Long("write-config") => Some(&mut cli.write_config),
-                Arg::Long("check-config") => Some(&mut cli.check_config),
-                Arg::Long("no-config") => Some(&mut cli.no_config),
-                _ => None,
-            };
-            if let Some(slot) = flag_slot {
-                set_flag(slot);
-                continue;
-            }
-
             match arg {
+                Arg::Short('s') | Arg::Long("subreaper") => set_flag(&mut cli.subreaper),
+                Arg::Short('w') | Arg::Long("warn-on-reap") => set_flag(&mut cli.warn_on_reap),
+                Arg::Short('g') | Arg::Long("pgroup-kill") => set_flag(&mut cli.pgroup_kill),
+                Arg::Long("write-restrict") => set_flag(&mut cli.write_restrict),
+                Arg::Long("restrict-warn-only") => set_flag(&mut cli.restrict_warn_only),
+                Arg::Long("write-no-dev") => set_flag(&mut cli.write_no_dev),
+                Arg::Long("scope-signals") => set_flag(&mut cli.scope_signals),
+                Arg::Long("scope-abstract-unix") => set_flag(&mut cli.scope_abstract_unix),
+                Arg::Long("expand-env") => set_flag(&mut cli.expand_env),
+                Arg::Long("explain") => set_flag(&mut cli.explain),
+                Arg::Long("print-config") => set_flag(&mut cli.print_config),
+                Arg::Long("write-config") => set_flag(&mut cli.write_config),
+                Arg::Long("check-config") => set_flag(&mut cli.check_config),
+                Arg::Long("no-config") => set_flag(&mut cli.no_config),
                 Arg::Short('p') | Arg::Long("parent-death-signal") => {
                     let raw = parser
                         .string()
                         .map_err(|err| option_osarg_error("--parent-death-signal", err))?;
-                    cli.pdeath = Some(parse_signal(raw)?);
+                    cli.pdeath = Some(parse_signal(raw).map_err(CliParseError::message)?);
                 }
-                Arg::Short('v') | Arg::Long("verbose") => {
-                    count_flag(&mut cli.verbosity);
-                }
-                Arg::Short('e') | Arg::Long("remap-exit") => {
-                    cli.remap_exit.push(
-                        parser
-                            .parse()
-                            .map_err(|err| option_osarg_error("--remap-exit", err))?,
-                    );
-                }
+                Arg::Short('v') | Arg::Long("verbose") => count_flag(&mut cli.verbosity),
+                Arg::Short('e') | Arg::Long("remap-exit") => parser
+                    .push_parse(&mut cli.remap_exit)
+                    .map_err(|err| option_osarg_error("--remap-exit", err))?,
                 Arg::Short('t') | Arg::Long("grace-ms") => {
                     cli.grace_ms = Some(
                         parser
@@ -569,13 +555,15 @@ impl Cli {
                         .map_err(|err| option_osarg_error("--stop-signal", err))?;
                     cli.stop_signal = Some(raw.parse()?);
                 }
-                Arg::Long("write-allow") => {
-                    cli.write_allow
-                        .push(parse_string_value(&mut parser, "--write-allow")?);
-                }
+                Arg::Long("write-allow") => parser
+                    .push_string(&mut cli.write_allow)
+                    .map_err(|err| option_osarg_error("--write-allow", err))?,
                 Arg::Long("write-preset") => {
-                    let preset = parse_string_value(&mut parser, "--write-preset")?;
-                    cli.write_preset.push(WritePreset::parse(&preset)?);
+                    let preset = parser
+                        .string()
+                        .map_err(|err| option_osarg_error("--write-preset", err))?;
+                    cli.write_preset
+                        .push(WritePreset::parse(preset).map_err(CliParseError::message)?);
                 }
                 Arg::Long("bind-tcp-allow") => {
                     cli.bind_tcp_allow
@@ -585,14 +573,12 @@ impl Cli {
                     cli.connect_tcp_allow
                         .push(parse_port_value(&mut parser, "--connect-tcp-allow")?);
                 }
-                Arg::Long("exec-allow") => {
-                    cli.exec_allow
-                        .push(parse_string_value(&mut parser, "--exec-allow")?);
-                }
-                Arg::Long("device-ioctl-allow") => {
-                    cli.device_ioctl_allow
-                        .push(parse_string_value(&mut parser, "--device-ioctl-allow")?);
-                }
+                Arg::Long("exec-allow") => parser
+                    .push_string(&mut cli.exec_allow)
+                    .map_err(|err| option_osarg_error("--exec-allow", err))?,
+                Arg::Long("device-ioctl-allow") => parser
+                    .push_string(&mut cli.device_ioctl_allow)
+                    .map_err(|err| option_osarg_error("--device-ioctl-allow", err))?,
                 Arg::Value(_) => {
                     let (command, remaining) = parser
                         .current_value_and_remaining()
@@ -633,10 +619,10 @@ impl Cli {
             .transpose()
     }
 
-    pub(crate) fn config_text(&self) -> Result<String, CliParseError> {
+    pub(crate) fn config_text(&self) -> Result<String, String> {
         let mut out = String::new();
         push_config_flag(&mut out, self.subreaper, "subreaper");
-        if let Some(signal) = self.parent_death_signal().map_err(CliParseError::message)? {
+        if let Some(signal) = self.parent_death_signal()? {
             push_config_value(&mut out, "parent-death-signal", signal.name);
         }
         let verbosity = self.resolved_verbosity();
@@ -661,19 +647,13 @@ impl Cli {
         }
         push_config_flag(&mut out, self.restrict_warn_only, "restrict-warn-only");
         push_config_flag(&mut out, self.write_no_dev, "write-no-dev");
-        for port in &self.bind_tcp_allow {
-            push_config_value(
-                &mut out,
-                "bind-tcp-allow",
-                validate_port("--bind-tcp-allow", *port)?,
-            );
+        for &port in &self.bind_tcp_allow {
+            let port = validate_port("--bind-tcp-allow", port)?;
+            push_config_value(&mut out, "bind-tcp-allow", port);
         }
-        for port in &self.connect_tcp_allow {
-            push_config_value(
-                &mut out,
-                "connect-tcp-allow",
-                validate_port("--connect-tcp-allow", *port)?,
-            );
+        for &port in &self.connect_tcp_allow {
+            let port = validate_port("--connect-tcp-allow", port)?;
+            push_config_value(&mut out, "connect-tcp-allow", port);
         }
         push_config_flag(&mut out, self.scope_signals, "scope-signals");
         push_config_flag(&mut out, self.scope_abstract_unix, "scope-abstract-unix");
@@ -748,9 +728,9 @@ fn push_config_value(out: &mut String, key: &str, value: impl fmt::Display) {
     let _ = fmt::write(out, format_args!("{key} {value}\n"));
 }
 
-fn push_config_paths(out: &mut String, key: &str, paths: &[String]) -> Result<(), CliParseError> {
+fn push_config_paths(out: &mut String, key: &str, paths: &[String]) -> Result<(), String> {
     for path in paths {
-        validate_config_value(key, path).map_err(CliParseError::message)?;
+        validate_config_value(key, path)?;
         push_config_value(out, key, path);
     }
     Ok(())
@@ -839,7 +819,7 @@ fn apply_config_line(
         "parent-death-signal" => {
             cli.pdeath = Some(
                 parse_signal(config_value(path, line_no, key, value)?)
-                    .map_err(|err| config_error(path, line_no, err.to_string()))?,
+                    .map_err(|err| config_error(path, line_no, err))?,
             );
             Ok(())
         }
@@ -870,10 +850,8 @@ fn apply_config_line(
         }
         "write-preset" => {
             let preset = config_value(path, line_no, key, value)?;
-            cli.write_preset.push(
-                WritePreset::parse(preset)
-                    .map_err(|err| config_error(path, line_no, err.to_string()))?,
-            );
+            cli.write_preset
+                .push(WritePreset::parse(preset).map_err(|err| config_error(path, line_no, err))?);
             Ok(())
         }
         "restrict-warn-only" => {
@@ -980,7 +958,7 @@ fn parse_config_port(
     value: Option<&str>,
 ) -> Result<u16, CliParseError> {
     let port = parse_config_value::<u16>(path, line_no, key, value)?;
-    validate_port(key, port).map_err(|err| config_error(path, line_no, err.to_string()))
+    validate_port(key, port).map_err(|err| config_error(path, line_no, err))
 }
 
 fn parse_config_verbosity(
@@ -1009,19 +987,8 @@ fn config_error(path: &Path, line_no: usize, message: String) -> CliParseError {
     )))
 }
 
-fn parse_signal(raw: &str) -> Result<String, CliParseError> {
-    ParentDeathSignal::parse(raw)
-        .map(|signal| signal.name.to_owned())
-        .map_err(CliParseError::message)
-}
-
-fn parse_string_value<I>(parser: &mut Parser<I>, option: &str) -> Result<String, CliParseError>
-where
-    I: Iterator<Item = OsString>,
-{
-    parser
-        .string_owned()
-        .map_err(|err| option_osarg_error(option, err))
+fn parse_signal(raw: &str) -> Result<String, String> {
+    ParentDeathSignal::parse(raw).map(|signal| signal.name.to_owned())
 }
 
 fn parse_port_value<I>(parser: &mut Parser<I>, option: &str) -> Result<u16, CliParseError>
@@ -1031,14 +998,12 @@ where
     let port = parser
         .parse::<u16>()
         .map_err(|err| option_osarg_error(option, err))?;
-    validate_port(option, port)
+    validate_port(option, port).map_err(CliParseError::message)
 }
 
-fn validate_port(option: &str, port: u16) -> Result<u16, CliParseError> {
+pub(crate) fn validate_port(option: &str, port: u16) -> Result<u16, String> {
     if port == 0 {
-        return Err(CliParseError::message(format!(
-            "invalid value for {option}: 0 (expected 1-65535)"
-        )));
+        return Err(format!("invalid value for {option}: 0 (expected 1-65535)"));
     }
     Ok(port)
 }
@@ -1107,8 +1072,7 @@ mod tests {
 
     #[test]
     fn parse_signal_rejects_unknown_values_without_raw_control_bytes() {
-        let err = parse_signal("\u{1b}[31m").expect_err("control-byte signal must fail");
-        let message = err.to_string();
+        let message = parse_signal("\u{1b}[31m").expect_err("control-byte signal must fail");
 
         assert!(message.contains(r"\u{1b}"));
         assert!(!message.contains('\u{1b}'));
@@ -1933,7 +1897,7 @@ mod tests {
 
         let err = cli.config_text().expect_err("multiline value must fail");
         assert!(
-            err.to_string().contains("cannot contain newlines"),
+            err.contains("cannot contain newlines"),
             "unexpected error: {err}"
         );
     }
@@ -1946,7 +1910,7 @@ mod tests {
                 .config_text()
                 .expect_err("non-roundtrippable config value must fail");
             assert!(
-                err.to_string().contains("cannot"),
+                err.contains("cannot"),
                 "unexpected error for {value:?}: {err}"
             );
         }
@@ -1974,7 +1938,7 @@ mod tests {
                 .config_text()
                 .expect_err("relative landlock path must not serialize");
             assert!(
-                err.to_string().contains("absolute path"),
+                err.contains("absolute path"),
                 "unexpected relative-path serialization error: {err}"
             );
         }
@@ -1999,10 +1963,9 @@ mod tests {
             pdeath: Some("\u{1b}[31m".into()),
             ..Cli::default()
         };
-        let err = invalid_signal
+        let message = invalid_signal
             .config_text()
             .expect_err("invalid manual pdeath signal must fail");
-        let message = err.to_string();
         assert!(message.contains("invalid signal"));
         assert!(message.contains(r"\u{1b}"));
         assert!(!message.contains('\u{1b}'));
@@ -2021,7 +1984,7 @@ mod tests {
                 .config_text()
                 .expect_err("zero TCP port must not be serialized");
             assert!(
-                err.to_string().contains("expected 1-65535"),
+                err.contains("expected 1-65535"),
                 "unexpected zero-port serialization error: {err}"
             );
         }

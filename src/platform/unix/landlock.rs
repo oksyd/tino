@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -27,7 +27,7 @@ pub(super) struct LandlockConfig {
 /// interpreter inspection and rule creation must all use this same object.
 #[derive(Debug)]
 pub(super) struct PinnedPath {
-    path: CString,
+    path: PathBuf,
     file: File,
 }
 
@@ -48,20 +48,17 @@ impl PinnedPath {
         let file = unsafe { File::from_raw_fd(fd) };
         // Obtain a label after pinning. A fallback label never participates in
         // rule application, including when procfs is unavailable to --explain.
-        let canonical = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .or_else(|_| std::fs::canonicalize(path))?;
-        Ok(Self {
-            path: CString::new(canonical.as_os_str().as_bytes())?,
-            file,
-        })
+        Ok(Self { path, file })
     }
 
-    pub(super) fn as_c_str(&self) -> &CStr {
-        &self.path
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.path.as_os_str().as_bytes()
     }
 
     pub(super) fn path(&self) -> &Path {
-        Path::new(std::ffi::OsStr::from_bytes(self.path.as_bytes()))
+        &self.path
     }
 
     pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
@@ -94,7 +91,7 @@ pub(super) enum LandlockError<'a> {
     QueryAbi(Errno),
     CreateRuleset(Errno),
     AddRule {
-        path: &'a CStr,
+        path: &'a Path,
         errno: Errno,
     },
     AddNetPortRule {
@@ -129,7 +126,7 @@ impl fmt::Display for LandlockError<'_> {
                 errno
             }
             Self::AddRule { path, errno } => {
-                write!(f, "add rule {}", path.to_bytes().escape_ascii())?;
+                write!(f, "add rule {}", path.as_os_str().as_bytes().escape_ascii())?;
                 errno
             }
             Self::AddNetPortRule {
@@ -198,12 +195,10 @@ struct LandlockNetPortAttr {
     port: u64,
 }
 
-pub(super) fn apply(config: &LandlockConfig) -> Result<u32, LandlockError<'_>> {
-    let abi_version = match query_abi_version() {
-        Ok(Some(version)) => version,
-        Ok(None) => return Err(LandlockError::NotSupported),
-        Err(errno) => return Err(LandlockError::QueryAbi(errno)),
-    };
+pub(super) fn apply(config: &LandlockConfig) -> Result<(), LandlockError<'_>> {
+    let abi_version = query_abi_version()
+        .map_err(LandlockError::QueryAbi)?
+        .ok_or(LandlockError::NotSupported)?;
 
     let handled_writes = handled_write_access_fs(abi_version, config.write_requested)?;
     // An empty discovered allowlist must deny all execution when requested.
@@ -271,31 +266,33 @@ pub(super) fn apply(config: &LandlockConfig) -> Result<u32, LandlockError<'_>> {
 
     set_no_new_privs().map_err(LandlockError::SetNoNewPrivs)?;
     match restrict_self(ruleset_fd) {
-        Ok(()) => {}
-        Err(errno) if errno_indicates_not_supported(errno) => {
-            return Err(LandlockError::NotSupported);
-        }
-        Err(errno) => return Err(LandlockError::RestrictSelf(errno)),
+        Ok(()) => Ok(()),
+        Err(errno) if errno_indicates_not_supported(errno) => Err(LandlockError::NotSupported),
+        Err(errno) => Err(LandlockError::RestrictSelf(errno)),
     }
+}
 
-    Ok(abi_version)
+const fn checked_access(
+    current_abi: u32,
+    required_abi: u32,
+    feature: &'static str,
+    mask: u64,
+) -> Result<u64, LandlockError<'static>> {
+    if mask != 0 && current_abi < required_abi {
+        return Err(LandlockError::AbiTooOld {
+            feature,
+            required_abi,
+            current_abi,
+        });
+    }
+    Ok(mask)
 }
 
 const fn handled_write_access_fs(
     abi_version: u32,
     requested: bool,
 ) -> Result<u64, LandlockError<'static>> {
-    if !requested {
-        return Ok(0);
-    }
-    if abi_version < 3 {
-        return Err(LandlockError::AbiTooOld {
-            feature: "filesystem write restrictions",
-            required_abi: 3,
-            current_abi: abi_version,
-        });
-    }
-    Ok(LANDLOCK_ACCESS_FS_WRITE_FILE
+    const WRITES: u64 = LANDLOCK_ACCESS_FS_WRITE_FILE
         | LANDLOCK_ACCESS_FS_REMOVE_DIR
         | LANDLOCK_ACCESS_FS_REMOVE_FILE
         | LANDLOCK_ACCESS_FS_MAKE_CHAR
@@ -306,7 +303,9 @@ const fn handled_write_access_fs(
         | LANDLOCK_ACCESS_FS_MAKE_BLOCK
         | LANDLOCK_ACCESS_FS_MAKE_SYM
         | LANDLOCK_ACCESS_FS_REFER
-        | LANDLOCK_ACCESS_FS_TRUNCATE)
+        | LANDLOCK_ACCESS_FS_TRUNCATE;
+    let mask = if requested { WRITES } else { 0 };
+    checked_access(abi_version, 3, "filesystem write restrictions", mask)
 }
 
 const fn allowed_write_access_fs(handled_writes: u64) -> u64 {
@@ -325,17 +324,12 @@ const fn handled_ioctl_access(
     abi_version: u32,
     requested: bool,
 ) -> Result<u64, LandlockError<'static>> {
-    if !requested {
-        return Ok(0);
-    }
-    if abi_version < 5 {
-        return Err(LandlockError::AbiTooOld {
-            feature: "device ioctl restrictions",
-            required_abi: 5,
-            current_abi: abi_version,
-        });
-    }
-    Ok(LANDLOCK_ACCESS_FS_IOCTL_DEV)
+    let mask = if requested {
+        LANDLOCK_ACCESS_FS_IOCTL_DEV
+    } else {
+        0
+    };
+    checked_access(abi_version, 5, "device ioctl restrictions", mask)
 }
 
 const fn handled_network_access(
@@ -343,17 +337,6 @@ const fn handled_network_access(
     allow_bind_tcp: bool,
     allow_connect_tcp: bool,
 ) -> Result<u64, LandlockError<'static>> {
-    if !allow_bind_tcp && !allow_connect_tcp {
-        return Ok(0);
-    }
-    if abi_version < 4 {
-        return Err(LandlockError::AbiTooOld {
-            feature: "TCP port restrictions",
-            required_abi: 4,
-            current_abi: abi_version,
-        });
-    }
-
     let mut handled = 0;
     if allow_bind_tcp {
         handled |= LANDLOCK_ACCESS_NET_BIND_TCP;
@@ -361,7 +344,7 @@ const fn handled_network_access(
     if allow_connect_tcp {
         handled |= LANDLOCK_ACCESS_NET_CONNECT_TCP;
     }
-    Ok(handled)
+    checked_access(abi_version, 4, "TCP port restrictions", handled)
 }
 
 const fn handled_scope_access(
@@ -369,17 +352,6 @@ const fn handled_scope_access(
     scope_signals: bool,
     scope_abstract_unix: bool,
 ) -> Result<u64, LandlockError<'static>> {
-    if !scope_signals && !scope_abstract_unix {
-        return Ok(0);
-    }
-    if abi_version < 6 {
-        return Err(LandlockError::AbiTooOld {
-            feature: "IPC scopes",
-            required_abi: 6,
-            current_abi: abi_version,
-        });
-    }
-
     let mut handled = 0;
     if scope_abstract_unix {
         handled |= LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
@@ -387,7 +359,7 @@ const fn handled_scope_access(
     if scope_signals {
         handled |= LANDLOCK_SCOPE_SIGNAL;
     }
-    Ok(handled)
+    checked_access(abi_version, 6, "IPC scopes", handled)
 }
 
 pub(super) fn query_abi_version() -> std::result::Result<Option<u32>, Errno> {
@@ -475,7 +447,7 @@ fn add_path_beneath_rule(
     };
     if ret == -1 {
         return Err(LandlockError::AddRule {
-            path: path.as_c_str(),
+            path: path.path(),
             errno: Errno::last(),
         });
     }
@@ -546,6 +518,14 @@ mod tests {
         assert_eq!(allowed & LANDLOCK_ACCESS_FS_MAKE_CHAR, 0);
         assert_eq!(allowed & LANDLOCK_ACCESS_FS_MAKE_BLOCK, 0);
         assert_ne!(allowed & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+    }
+
+    #[test]
+    fn unrequested_restrictions_do_not_require_a_newer_abi() {
+        assert_eq!(handled_write_access_fs(1, false).unwrap(), 0);
+        assert_eq!(handled_network_access(1, false, false).unwrap(), 0);
+        assert_eq!(handled_ioctl_access(1, false).unwrap(), 0);
+        assert_eq!(handled_scope_access(1, false, false).unwrap(), 0);
     }
 
     #[test]

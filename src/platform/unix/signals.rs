@@ -1,7 +1,7 @@
 use super::sys::{
     Errno, Pid, SIGABRT, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGPIPE, SIGSEGV, SIGSYS, SIGTRAP,
-    SigSet, Signal, SignalAction, SignalFd, current_process_id, new_signal_fd,
-    send_process_group_signal, send_process_signal,
+    SigSet, Signal, SignalAction, SignalFd, current_process_id, send_process_group_signal,
+    send_process_signal,
 };
 use crate::{Context, Result, bail, logging, signals::strip_sig_prefix};
 
@@ -79,7 +79,7 @@ pub(super) fn setup_signal_delivery() -> Result<(SigSet, SignalFd)> {
     }
     // Acquire the descriptor before changing the caller's mask. Both resources
     // are ready before the first read, and failure needs no signal rollback.
-    let signal_fd = new_signal_fd(&block).context("signalfd")?;
+    let signal_fd = SignalFd::new(&block).context("signalfd")?;
     // SIG_BLOCK keeps every caller-owned mask bit, including excluded signals.
     let previous_mask = block.block_on_thread().context("sigprocmask")?;
 

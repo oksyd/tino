@@ -240,8 +240,7 @@ fn explain(cli: Cli, env_defaults: &EnvDefaultLog, warn_implies_subreaper: bool)
     let mut out = String::new();
 
     let mut line = |args: std::fmt::Arguments<'_>| {
-        let _ = out.write_fmt(args);
-        let _ = out.write_char('\n');
+        let _ = writeln!(out, "{args}");
     };
 
     line(format_args!("mode: explain"));
@@ -335,34 +334,27 @@ fn explain(cli: Cli, env_defaults: &EnvDefaultLog, warn_implies_subreaper: bool)
         line(format_args!("ipc_scope.enabled: false"));
     }
 
-    if policy.exec_requested {
-        line(format_args!("exec_restrict.enabled: true"));
-        line(format_args!("exec_restrict.backend: landlock"));
-        line(format_args!(
-            "exec_restrict.warn_only: {}",
-            policy.warn_only
-        ));
-        line(format_args!(
-            "exec_restrict.allow_paths: {}",
-            escaped_list(&policy.exec_allow_paths)
-        ));
-    } else {
-        line(format_args!("exec_restrict.enabled: false"));
-    }
-
-    if !policy.device_ioctl_allow_paths.is_empty() {
-        line(format_args!("device_ioctl_restrict.enabled: true"));
-        line(format_args!("device_ioctl_restrict.backend: landlock"));
-        line(format_args!(
-            "device_ioctl_restrict.warn_only: {}",
-            policy.warn_only
-        ));
-        line(format_args!(
-            "device_ioctl_restrict.allow_paths: {}",
-            escaped_list(&policy.device_ioctl_allow_paths)
-        ));
-    } else {
-        line(format_args!("device_ioctl_restrict.enabled: false"));
+    for (section, enabled, paths) in [
+        (
+            "exec_restrict",
+            policy.exec_requested,
+            &policy.exec_allow_paths,
+        ),
+        (
+            "device_ioctl_restrict",
+            !policy.device_ioctl_allow_paths.is_empty(),
+            &policy.device_ioctl_allow_paths,
+        ),
+    ] {
+        line(format_args!("{section}.enabled: {enabled}"));
+        if enabled {
+            line(format_args!("{section}.backend: landlock"));
+            line(format_args!("{section}.warn_only: {}", policy.warn_only));
+            line(format_args!(
+                "{section}.allow_paths: {}",
+                escaped_list(paths)
+            ));
+        }
     }
 
     if !env_defaults.warnings.is_empty() {
@@ -466,9 +458,7 @@ fn explain_pdeath(cli: &Cli) -> Result<&'static str> {
 }
 
 fn validated_config_text(cli: &Cli) -> Result<String> {
-    let text = cli
-        .config_text()
-        .map_err(|err| Error::usage(err.to_string()))?;
+    let text = cli.config_text().map_err(Error::usage)?;
     platform_impl::validate_landlock_config(cli)?;
     Ok(text)
 }
@@ -649,6 +639,26 @@ fn temp_path_for_attempt(path: &Path, attempt: u32) -> Result<PathBuf> {
         attempt
     ));
     Ok(temp_path)
+}
+
+#[cfg(test)]
+fn unique_test_name(name: &str) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("tino-{name}-{}-{nanos}", std::process::id())
+}
+
+#[cfg(test)]
+fn test_dir(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
+    let dir = std::env::temp_dir().join(unique_test_name(name));
+    fs::create_dir(&dir).expect("create unique test directory");
+    DropGuard::new(dir, |dir| {
+        fs::remove_dir_all(dir).expect("remove test directory")
+    })
 }
 
 #[cfg(test)]
@@ -903,22 +913,9 @@ mod tests {
         );
     }
 
-    fn unique_test_dir(name: &str) -> PathBuf {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("tino-{name}-{}-{nanos}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
     #[test]
     fn atomic_write_replaces_existing_file() {
-        let dir = unique_test_dir("atomic-write-replace");
+        let dir = test_dir("atomic-write-replace");
         let path = dir.join("tino.conf");
         fs::write(&path, b"old\n").expect("write old config");
 
@@ -929,7 +926,6 @@ mod tests {
             !temp_path_for(&path).expect("temp path").exists(),
             "temporary config file should be renamed away"
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(target_os = "linux")]
@@ -938,29 +934,37 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        const PROBE_PATH: &str = "TINO_TEST_CONFIG_FILE_SIZE_LIMIT_PATH";
-        if let Some(path) = std::env::var_os(PROBE_PATH) {
-            let error = write_file_atomically(Path::new(&path), b"new\n")
-                .expect_err("partial config write must fail");
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes to the supplied rlimit structure.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut limit) },
+            0
+        );
+        if limit.rlim_cur == 1 {
+            let dir = test_dir("atomic-write-file-size-limit");
+            let path = dir.join("config");
+            fs::write(&path, b"x").unwrap();
+            let error =
+                write_file_atomically(&path, b"new\n").expect_err("partial config write must fail");
             let source = std::error::Error::source(&error)
                 .unwrap()
                 .downcast_ref::<io::Error>()
                 .unwrap();
             assert_eq!(source.raw_os_error(), Some(libc::EFBIG));
+            assert_eq!(fs::read(&path).unwrap(), b"x");
+            assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
             return;
         }
 
-        let dir = unique_test_dir("atomic-write-file-size-limit");
-        let path = dir.join("config");
-        fs::write(&path, b"old\n").unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "platform::tests::atomic_write_cleans_temp_file_after_file_size_limit",
-                "--nocapture",
-            ])
-            .env(PROBE_PATH, &path);
+        command.args([
+            "--exact",
+            "platform::tests::atomic_write_cleans_temp_file_after_file_size_limit",
+            "--nocapture",
+        ]);
         // SAFETY: only the isolated test process receives this resource limit.
         unsafe {
             command.pre_exec(|| {
@@ -976,9 +980,6 @@ mod tests {
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read(&path).unwrap(), b"old\n");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_family = "unix")]
@@ -986,7 +987,7 @@ mod tests {
     fn atomic_write_preserves_existing_permissions() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 
-        let dir = unique_test_dir("atomic-write-permissions");
+        let dir = test_dir("atomic-write-permissions");
         let path = dir.join("tino.conf");
         fs::write(&path, b"old\n").expect("write old config");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))
@@ -1020,7 +1021,6 @@ mod tests {
         let new = fs::metadata(&path).expect("stat new config");
         assert_eq!((new.uid(), new.gid()), (original.uid(), original.gid()));
         assert_eq!(new.mode() & 0o777, 0o640);
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(target_os = "linux")]
@@ -1028,8 +1028,7 @@ mod tests {
     fn atomic_write_preserves_the_files_access_acl() {
         use std::os::fd::AsRawFd;
 
-        let dir = unique_test_dir("config-acl");
-        let dir = DropGuard::new(dir, |dir| fs::remove_dir_all(dir).unwrap());
+        let dir = test_dir("config-acl");
         let path = dir.join("tino.conf");
         let original = fs::File::create(&path).unwrap();
         let access = c"system.posix_acl_access";
@@ -1100,7 +1099,7 @@ mod tests {
     fn atomic_write_respects_creation_permissions_for_new_config() {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let dir = unique_test_dir("atomic-write-new-permissions");
+        let dir = test_dir("atomic-write-new-permissions");
         let path = dir.join("tino.conf");
         let reference = fs::OpenOptions::new()
             .write(true)
@@ -1115,7 +1114,6 @@ mod tests {
             fs::metadata(&path).unwrap().mode() & 0o777,
             reference.metadata().unwrap().mode() & 0o777
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(target_family = "unix")]
@@ -1123,7 +1121,7 @@ mod tests {
     fn atomic_write_does_not_follow_existing_temp_symlink() {
         use std::os::unix::fs::symlink;
 
-        let dir = unique_test_dir("atomic-write-symlink");
+        let dir = test_dir("atomic-write-symlink");
         let path = dir.join("tino.conf");
         let outside = dir.join("outside");
         fs::write(&path, b"old\n").expect("write old config");
@@ -1137,7 +1135,6 @@ mod tests {
             fs::read_to_string(&outside).expect("read outside marker"),
             "outside\n"
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(target_family = "unix")]
@@ -1145,7 +1142,7 @@ mod tests {
     fn atomic_write_rejects_destination_symlink() {
         use std::os::unix::fs::symlink;
 
-        let dir = unique_test_dir("atomic-write-destination-symlink");
+        let dir = test_dir("atomic-write-destination-symlink");
         let path = dir.join("tino.conf");
         let outside = dir.join("outside");
         fs::write(&outside, b"outside\n").expect("write outside marker");
@@ -1169,12 +1166,11 @@ mod tests {
                 .is_symlink(),
             "destination symlink should remain untouched"
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]
     fn atomic_write_rejects_non_file_destination() {
-        let dir = unique_test_dir("atomic-write-destination-directory");
+        let dir = test_dir("atomic-write-destination-directory");
         let path = dir.join("tino.conf");
         fs::create_dir_all(&path).expect("create destination directory");
 
@@ -1189,12 +1185,11 @@ mod tests {
             path.is_dir(),
             "destination directory should remain untouched"
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]
     fn write_config_does_not_create_parent_when_serialization_fails() {
-        let dir = unique_test_dir("write-config-invalid");
+        let dir = test_dir("write-config-invalid");
         let parent = dir.join("missing-parent");
         let path = parent.join("tino.conf");
         let cli = Cli {
@@ -1212,6 +1207,5 @@ mod tests {
             !parent.exists(),
             "invalid config must not create parent directories"
         );
-        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 }

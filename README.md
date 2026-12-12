@@ -65,7 +65,8 @@ waits for adopted children, and the service signals its own workers. After a nat
 main-process exit, cleanup uses `--grace-ms` or 500 ms by default.
 
 `--expand-env` supports `${VAR}`, `${VAR:-default}`, and `$$` without a shell.
-Quote expressions when invoking tino from a shell; unbraced `$VAR` is unchanged.
+Braces in defaults must be balanced. Unbraced `$VAR` is unchanged.
+Quote expressions when invoking tino from a shell.
 
 `--remap-exit CODE` treats a matching service status as success. A signal that
 terminates the process during or after exec can also be remapped as `128 + signal`.

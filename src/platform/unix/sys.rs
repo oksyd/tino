@@ -114,9 +114,12 @@ pub(crate) struct DiagnosticWriteGuard {
 }
 
 impl DiagnosticWriteGuard {
-    // Uses only stack storage and signal-safe calls, including in a forked child.
     pub(crate) fn new() -> Option<Self> {
-        let mut blocked = SigSet::empty();
+        Self::protect_write(SigSet::empty())
+    }
+
+    // Uses only stack storage and signal-safe calls, including in a forked child.
+    fn protect_write(mut blocked: SigSet) -> Option<Self> {
         blocked.add_raw(libc::SIGPIPE);
         blocked.add_raw(libc::SIGXFSZ);
         let mut guard = Self {
@@ -161,8 +164,7 @@ impl Drop for DiagnosticWriteGuard {
     }
 }
 
-pub(crate) struct DiagnosticWriter {
-    fd: OwnedFd,
+struct DiagnosticWriter {
     target: DiagnosticTarget,
     remaining_retries: usize,
     signals: DiagnosticWriteGuard,
@@ -170,17 +172,16 @@ pub(crate) struct DiagnosticWriter {
     buffered: usize,
 }
 
-enum DiagnosticTarget {
-    Direct,
-    Socket,
-    InheritedPipe,
+pub(crate) enum DiagnosticTarget {
+    Direct(OwnedFd),
+    Socket(OwnedFd),
+    InheritedPipe(OwnedFd),
 }
 
-impl DiagnosticWriter {
+impl DiagnosticTarget {
     // Only stack storage and async-signal-safe calls are used so exec failure
     // diagnostics can use the same writer after fork.
     pub(crate) fn stderr() -> Option<Self> {
-        let signals = DiagnosticWriteGuard::new()?;
         // Pin the descriptor before classifying it: configuration-only calls
         // can run in hosts whose other threads redirect stderr with dup2.
         let fd = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
@@ -208,7 +209,7 @@ impl DiagnosticWriter {
         let terminal = kind == libc::S_IFCHR
             && original.st_rdev != libc::makedev(5, 2)
             && unsafe { libc::isatty(fd) } == 1;
-        let (fd, target) = if kind == libc::S_IFIFO || terminal {
+        if kind == libc::S_IFIFO || terminal {
             use std::io::Write as _;
 
             // Isolate O_NONBLOCK from the managed command. Refer to the pinned
@@ -224,51 +225,61 @@ impl DiagnosticWriter {
             };
             if fd >= 0 {
                 // SAFETY: open returned a fresh descriptor owned by this writer.
-                (
-                    unsafe { OwnedFd::from_raw_fd(fd) },
-                    DiagnosticTarget::Direct,
-                )
+                Some(Self::Direct(unsafe { OwnedFd::from_raw_fd(fd) }))
             } else if kind == libc::S_IFIFO {
-                (pinned, DiagnosticTarget::InheritedPipe)
+                Some(Self::InheritedPipe(pinned))
             } else {
-                return None;
+                None
             }
         } else if kind == libc::S_IFSOCK {
-            (pinned, DiagnosticTarget::Socket)
+            Some(Self::Socket(pinned))
         } else {
             // Preserve shared offsets and append behavior for regular files.
-            (pinned, DiagnosticTarget::Direct)
+            Some(Self::Direct(pinned))
+        }
+    }
+
+    pub(crate) fn write_line(self, args: fmt::Arguments<'_>) {
+        use std::fmt::Write as _;
+
+        // A background diagnostic on a TOSTOP terminal must not stop the
+        // whole job. Block SIGTTOU only while writing, never across exec.
+        let mut blocked = SigSet::empty();
+        blocked.add_raw(libc::SIGTTOU);
+        let Some(signals) = DiagnosticWriteGuard::protect_write(blocked) else {
+            return;
         };
-        Some(Self {
-            fd,
-            target,
+        let mut writer = DiagnosticWriter {
+            target: self,
             remaining_retries: 64,
             signals,
             buffer: [0; libc::PIPE_BUF],
             buffered: 0,
-        })
+        };
+        let _ = writeln!(writer, "{args}");
     }
+}
 
+impl DiagnosticWriter {
     fn flush(&mut self) -> fmt::Result {
         let mut bytes = &self.buffer[..std::mem::take(&mut self.buffered)];
         while !bytes.is_empty() {
             // SAFETY: bytes is valid for this length and the descriptor remains
             // borrowed or owned for the writer's lifetime. Socket flags apply
             // to this send only, leaving the caller's descriptor flags intact.
-            let fd = self.fd.as_raw_fd();
-            let written = match self.target {
-                DiagnosticTarget::Socket => byte_count(unsafe {
+            let written = match &self.target {
+                DiagnosticTarget::Socket(fd) => byte_count(unsafe {
                     libc::send(
-                        fd,
+                        fd.as_raw_fd(),
                         bytes.as_ptr().cast(),
                         bytes.len(),
                         libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
                     )
                 }),
-                DiagnosticTarget::Direct => {
-                    byte_count(unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) })
-                }
-                DiagnosticTarget::InheritedPipe => write_inherited_pipe(fd, bytes),
+                DiagnosticTarget::Direct(fd) => byte_count(unsafe {
+                    libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len())
+                }),
+                DiagnosticTarget::InheritedPipe(fd) => write_inherited_pipe(fd.as_raw_fd(), bytes),
             };
             match written {
                 Ok(count) if count == bytes.len() => break,
@@ -277,7 +288,7 @@ impl DiagnosticWriter {
                 Err(Errno::EINTR) => {}
                 Err(errno) => {
                     // MSG_NOSIGNAL already suppresses socket write signals.
-                    if !matches!(self.target, DiagnosticTarget::Socket) {
+                    if !matches!(self.target, DiagnosticTarget::Socket(_)) {
                         self.signals.consume_failure(errno.raw());
                     }
                     return Err(fmt::Error);
@@ -574,7 +585,8 @@ pub(super) struct SignalFd {
 }
 
 impl SignalFd {
-    fn with_flags(block: &SigSet, flags: libc::c_int) -> Result<Self> {
+    pub(super) fn new(block: &SigSet) -> Result<Self> {
+        let flags = libc::SFD_NONBLOCK | libc::SFD_CLOEXEC;
         // SAFETY: signalfd receives a valid sigset pointer and returns a new owned fd on success.
         let fd = unsafe { libc::signalfd(-1, block.as_ptr(), flags) };
         if fd == -1 {
@@ -798,10 +810,6 @@ fn waitpid(selector: libc::pid_t, options: libc::c_int) -> Result<WaitStatus> {
         -1 => Err(Errno::last()),
         pid => WaitStatus::from_raw(Pid::from_raw(pid), status),
     }
-}
-
-pub(super) fn new_signal_fd(block: &SigSet) -> Result<SignalFd> {
-    SignalFd::with_flags(block, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC)
 }
 
 pub(super) fn send_process_signal(pid: Pid, sig: libc::c_int) -> Result<()> {
