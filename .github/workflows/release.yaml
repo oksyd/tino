@@ -17,7 +17,7 @@ jobs:
     outputs:
       target-count: ${{ strategy.job-total }}
     env:
-      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTUP_TOOLCHAIN: 1.100.1
     permissions:
       contents: read
       id-token: write
