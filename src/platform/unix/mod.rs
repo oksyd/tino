@@ -1,17 +1,17 @@
-use super::LandlockExplain;
 use crate::{
     Context, Error, Result, bail,
-    cli::{Cli, WritePreset, validate_port},
-    diagnostic::{escape_path, escape_str},
+    cli::{Cli, WritePreset},
+    diagnostic::escape_path,
     logging,
 };
-#[cfg(test)]
-use std::cell::RefCell;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ffi::{CString, OsString},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read},
+    mem::DropGuard,
+    num::NonZeroU16,
     os::unix::ffi::{OsStrExt, OsStringExt},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -27,21 +27,20 @@ mod signals;
 pub(crate) mod sys;
 
 use child::{
-    ChildSignals, ControllingTerminal, ExecStatus, TerminalJob, configure_parent_prctl,
-    manage_process_group, pdeath_signal, resolve_command_args, spawn_child,
+    ChildSignals, ControllingTerminal, ExitRemap, TerminalJob, configure_parent_prctl,
+    resolve_command_args, spawn_child,
 };
 use landlock::{LandlockConfig, PathRuleKind, PinnedPath};
+use libc::{SIGCHLD, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGTTIN, SIGTTOU};
+pub(crate) use signals::{display_signal, parse_stop_signal};
 use signals::{
-    SignalDispositionRestore, read_forwardable_signal, restore_signal_delivery, send_signal,
+    read_forwardable_signal, restore_on_drop, restore_signal_delivery, send_signal,
     setup_signal_delivery,
 };
-pub(crate) use signals::{display_signal, parse_stop_signal};
-#[cfg(test)]
-use sys::Signal;
 use sys::{
-    Errno, Pid, PollTimeout, SIGCHLD, SIGINT, SIGKILL, SIGQUIT, SIGTERM, SIGTTIN, SIGTTOU, SigSet,
-    SignalFd, WaitStatus, process_group_exists, process_group_of, send_process_group_signal,
-    send_process_signal, waitpid_any_nohang, waitpid_child, waitpid_group_nohang,
+    Errno, Pid, PollTimeout, SigSet, SignalAction, SignalFd, WaitStatus, process_group_exists,
+    process_group_of, send_process_group_signal, send_process_signal, waitpid_any_nohang,
+    waitpid_child, waitpid_group_nohang,
 };
 
 type PinnedPaths = BTreeMap<Vec<u8>, PinnedPath>;
@@ -50,60 +49,57 @@ type PinnedPaths = BTreeMap<Vec<u8>, PinnedPath>;
 #[cfg(test)]
 static CHILD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-thread_local! {
-    static TEST_ENV_IDENTITY_PATHS: RefCell<Option<(PathBuf, PathBuf)>> =
-        const { RefCell::new(None) };
-}
-
 pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
-    let child_pdeath = pdeath_signal(&cli)?;
-    let (previous_mask, signal_fd) = setup_signal_delivery()?;
-    let signal_mask_restore = SignalMaskRestore::new(&previous_mask);
+    resolve_command_args(&mut cli.cmd, cli.expand_env).context("prepare child command")?;
+    let (mask, signal_fd) = setup_signal_delivery()?;
+    let mask = DropGuard::new(mask, |mask| {
+        if let Err(err) = restore_signal_delivery(mask) {
+            logging::warn(format_args!("{err:#}"));
+        }
+    });
     // Reset inherited SIG_IGN/SA_NOCLDWAIT before fork, and restore the caller's
     // disposition before unblocking signals when supervision ends.
-    let child_reaping_restore = SignalDispositionRestore::enable_child_reaping()?;
-    let effective_cmd = resolve_command_args(std::mem::take(&mut cli.cmd), cli.expand_env)
-        .context("prepare child command")?;
-    let landlock_config = build_landlock_config_for_args(&cli, &effective_cmd)?;
+    let sigchld = SignalAction::set_default(SIGCHLD)
+        .map(restore_on_drop)
+        .context("reset SIGCHLD disposition")?;
+    let landlock_config = build_landlock_config(&cli)?;
     if let Some(config) = &landlock_config
         && logging::debug_enabled()
     {
         log_landlock_policy(config);
     }
 
-    let exec_status = (!cli.remap_exit.is_empty())
-        .then(ExecStatus::new)
-        .transpose()
+    let remap = ExitRemap::prepare(std::mem::take(&mut cli.remap_exit))
         .context("track service exit status")?;
-    let parent_prctl = configure_parent_prctl(&cli)?;
+    let mut subreaper = configure_parent_prctl(&cli)?;
+    let child_signals = ChildSignals {
+        mask: &mask.previous,
+        supervisor_fd: signal_fd,
+        ignore_sigchld: sigchld.is_ignored(),
+        pdeath: cli.pdeath.map(|signal| signal.number),
+    };
+    let effective_cmd = std::mem::take(&mut cli.cmd);
+    // The pinned rules now own everything needed from the policy lists.
+    let options = SupervisionOptions::from(cli);
     let terminal = ControllingTerminal::open();
     let (child_pid, mut signal_fd, launch_gate) = spawn_child(
-        ChildSignals {
-            mask: &previous_mask,
-            supervisor_fd: signal_fd,
-            ignore_sigchld: child_reaping_restore.was_ignored(),
-            pdeath: child_pdeath,
-        },
+        child_signals,
         landlock_config.as_ref(),
-        cli.pgroup_kill,
+        options.pgroup_kill,
         terminal.as_ref(),
         effective_cmd,
-        exec_status.as_ref(),
-    )
-    .context("spawn child")?;
+        remap.as_ref(),
+    )?;
     // The child has its own copies, all closed by exec. The supervisor need
     // not retain policy descriptors for the entire workload lifetime.
     drop(landlock_config);
-    let use_pgroup = manage_process_group(cli.pgroup_kill, child_pid);
-    let mut terminal_job =
-        terminal.map(|tty| TerminalJob::new(tty, use_pgroup.then_some(child_pid), launch_gate));
+    let mut terminal_job = terminal
+        .map(|tty| TerminalJob::new(tty, options.pgroup_kill.then_some(child_pid), launch_gate));
 
     let mut report = ShutdownReport::default();
     let mut result = supervise_child(
-        &cli,
+        &options,
         child_pid,
-        use_pgroup,
         &mut signal_fd,
         &mut report,
         terminal_job.as_mut(),
@@ -113,9 +109,9 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
     if result.is_err() {
         if report.main_exit.is_none() {
             // Until reaped, the child reserves its PID and initial group ID.
-            cleanup_failed_supervision(child_pid, use_pgroup);
+            cleanup_failed_supervision(child_pid, options.pgroup_kill);
         }
-        if use_pgroup {
+        if options.pgroup_kill {
             cleanup_failed_process_group(child_pid);
         }
     }
@@ -124,11 +120,11 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
     // supervision error when one already exists.
     drop(terminal_job);
     let restores = [
-        parent_prctl.finish(),
-        child_reaping_restore
-            .finish()
+        subreaper.restore(),
+        DropGuard::dismiss(sigchld)
+            .restore()
             .context("restore SIGCHLD disposition"),
-        signal_mask_restore.finish(),
+        restore_signal_delivery(DropGuard::dismiss(mask)),
     ];
     for restore in restores {
         if let Err(restore_err) = restore {
@@ -142,85 +138,117 @@ pub(super) fn run_impl(mut cli: Cli) -> Result<i32> {
         }
     }
     let (status, cleanup) = result?;
-    let code = if exec_status.as_ref().is_some_and(ExecStatus::can_remap) {
-        compute_exit_code(status, &cli.remap_exit)
-    } else {
-        status
-    };
+    let code = remap.map_or(status, |remap| remap.apply(status));
     logging::info(format_args!(
         "exiting with {code}; cleanup={} ms, reaped_secondary={}, sigkill_sent={}",
         cleanup.as_millis(),
         report.reaped_secondary,
-        report.sigkill_sent
+        report.sigkill.sent()
     ));
     Ok(code)
 }
 
-struct SignalMaskRestore<'a> {
-    previous_mask: &'a SigSet,
-    active: bool,
-}
-
-impl<'a> SignalMaskRestore<'a> {
-    const fn new(previous_mask: &'a SigSet) -> Self {
-        Self {
-            previous_mask,
-            active: true,
-        }
-    }
-
-    fn finish(mut self) -> Result<()> {
-        self.active = false;
-        restore_signal_delivery(self.previous_mask)
-    }
-}
-
-impl Drop for SignalMaskRestore<'_> {
-    fn drop(&mut self) {
-        if self.active
-            && let Err(err) = restore_signal_delivery(self.previous_mask)
-        {
-            logging::warn(format_args!("restore signal mask failed: {}", err));
-        }
-    }
-}
-
 pub(super) fn validate_landlock_config(cli: &Cli) -> Result<()> {
-    build_landlock_config_for_args(cli, &[]).map(drop)
+    build_landlock_config(cli).map(drop)
 }
 
-pub(crate) fn bench_resolve_command_args(cmd: &[String], expand_env: bool) -> Result<Vec<String>> {
-    resolve_command_args(cmd.to_vec(), expand_env)
-}
+pub(super) fn explain_config(
+    mut cli: Cli,
+    mut line: impl FnMut(std::fmt::Arguments<'_>),
+) -> Result<()> {
+    resolve_command_args(&mut cli.cmd, cli.expand_env)?;
+    let policy = build_landlock_config(&cli)?.unwrap_or_default();
+    line(format_args!("command.effective: {:?}", cli.cmd));
+    let options = SupervisionOptions::from(cli);
+    let stop_signals = std::fmt::from_fn(|f| {
+        let mut list = f.debug_list();
+        for signal in options.termination_signals() {
+            list.entry(&format_args!("{}", display_signal(signal)));
+        }
+        list.finish()
+    });
+    line(format_args!("stop_signals: {stop_signals}"));
 
-pub(crate) fn bench_parse_shebang_interpreter(bytes: &[u8]) -> Option<String> {
-    parse_shebang(bytes).map(|(path, _)| path.to_string_lossy().into_owned())
-}
+    if policy.write_requested {
+        line(format_args!("write_restrict.enabled: true"));
+        line(format_args!("write_restrict.backend: landlock"));
+        line(format_args!(
+            "write_restrict.presets: {:?}",
+            policy.preset_names
+        ));
+        line(format_args!(
+            "write_restrict.warn_only: {}",
+            policy.warn_only
+        ));
+        line(format_args!(
+            "write_restrict.auto_allow_dev: {}",
+            policy.dev_dir.is_some()
+        ));
+        line(format_args!(
+            "write_restrict.allow_dirs: {:?}",
+            policy.writable_dirs
+        ));
+    } else {
+        line(format_args!("write_restrict.enabled: false"));
+    }
 
-pub(super) fn explain_config(cli: &Cli) -> Result<(Vec<String>, LandlockExplain)> {
-    let command = resolve_command_args(cli.cmd.clone(), cli.expand_env)?;
-    let Some(config) = build_landlock_config_for_args(cli, &command)? else {
-        return Ok((command, LandlockExplain::default()));
-    };
-    let policy = LandlockExplain {
-        write_requested: config.write_requested,
-        exec_requested: config.exec_requested,
-        warn_only: config.warn_only,
-        auto_allow_dev: config.dev_dir.is_some(),
-        preset_names: config.preset_names,
-        writable_dirs: explain_landlock_paths(&config.writable_dirs),
-        bind_tcp_ports: config.bind_tcp_ports,
-        connect_tcp_ports: config.connect_tcp_ports,
-        scope_signals: config.scope_signals,
-        scope_abstract_unix: config.scope_abstract_unix,
-        exec_allow_paths: explain_landlock_paths(&config.exec_allow_paths),
-        device_ioctl_allow_paths: explain_landlock_paths(&config.device_ioctl_allow_paths),
-    };
-    Ok((command, policy))
-}
+    let enabled = !policy.bind_tcp_ports.is_empty() || !policy.connect_tcp_ports.is_empty();
+    line(format_args!("tcp_restrict.enabled: {enabled}"));
+    if enabled {
+        line(format_args!("tcp_restrict.backend: landlock"));
+        line(format_args!("tcp_restrict.warn_only: {}", policy.warn_only));
+    }
+    for (direction, ports) in [
+        ("bind", &policy.bind_tcp_ports),
+        ("connect", &policy.connect_tcp_ports),
+    ] {
+        let mode = if ports.is_empty() {
+            "unrestricted"
+        } else {
+            "allowlist"
+        };
+        line(format_args!("tcp_restrict.{direction}_mode: {mode}"));
+        if enabled {
+            line(format_args!(
+                "tcp_restrict.{direction}_allow_ports: {ports:?}"
+            ));
+        }
+    }
 
-fn explain_landlock_paths(paths: &[PinnedPath]) -> Vec<String> {
-    paths.iter().map(|path| escape_path(path.path())).collect()
+    if policy.scope_signals || policy.scope_abstract_unix {
+        line(format_args!("ipc_scope.enabled: true"));
+        line(format_args!("ipc_scope.backend: landlock"));
+        line(format_args!("ipc_scope.warn_only: {}", policy.warn_only));
+        line(format_args!("ipc_scope.signals: {}", policy.scope_signals));
+        line(format_args!(
+            "ipc_scope.abstract_unix: {}",
+            policy.scope_abstract_unix
+        ));
+    } else {
+        line(format_args!("ipc_scope.enabled: false"));
+    }
+
+    for (section, enabled, paths) in [
+        (
+            "exec_restrict",
+            policy.exec_requested,
+            &policy.exec_allow_paths,
+        ),
+        (
+            "device_ioctl_restrict",
+            !policy.device_ioctl_allow_paths.is_empty(),
+            &policy.device_ioctl_allow_paths,
+        ),
+    ] {
+        line(format_args!("{section}.enabled: {enabled}"));
+        if enabled {
+            line(format_args!("{section}.backend: landlock"));
+            line(format_args!("{section}.warn_only: {}", policy.warn_only));
+            line(format_args!("{section}.allow_paths: {paths:?}"));
+        }
+    }
+
+    Ok(())
 }
 
 fn log_landlock_policy(config: &LandlockConfig) {
@@ -242,7 +270,7 @@ fn log_landlock_policy(config: &LandlockConfig) {
         ("device ioctl allow path", &config.device_ioctl_allow_paths),
     ] {
         for path in paths {
-            logging::debug(format_args!("{label}: {}", path.as_bytes().escape_ascii()));
+            logging::debug(format_args!("{label}: {}", escape_path(path.path())));
         }
     }
     for (direction, ports) in [
@@ -255,16 +283,7 @@ fn log_landlock_policy(config: &LandlockConfig) {
     }
 }
 
-#[cfg(test)]
 fn build_landlock_config(cli: &Cli) -> Result<Option<LandlockConfig>> {
-    let effective_cmd = resolve_command_args(cli.cmd.clone(), cli.expand_env)?;
-    build_landlock_config_for_args(cli, &effective_cmd)
-}
-
-fn build_landlock_config_for_args(
-    cli: &Cli,
-    effective_cmd: &[String],
-) -> Result<Option<LandlockConfig>> {
     let write_requested =
         cli.write_restrict || !cli.write_allow.is_empty() || !cli.write_preset.is_empty();
     let tcp_requested = !cli.bind_tcp_allow.is_empty() || !cli.connect_tcp_allow.is_empty();
@@ -280,29 +299,25 @@ fn build_landlock_config_for_args(
         return Ok(None);
     }
 
-    let mut writable_dirs = PinnedPaths::new();
     let mut preset_names = Vec::new();
     let mut write_dirs = BTreeMap::new();
-    let mut exec_allow = PinnedPaths::new();
-    let mut device_ioctl_allow = PinnedPaths::new();
-
     for preset in &cli.write_preset {
         let name = preset.as_str();
         if !preset_names.contains(&name) {
             preset_names.push(name);
             for &dir in preset_paths(*preset) {
-                write_dirs.insert(dir, true);
+                write_dirs.insert(Path::new(dir), true);
             }
         }
     }
     for raw in &cli.write_allow {
-        let path = landlock_absolute_path_option("--write-allow DIR", raw)?;
-        write_dirs.insert(path, false);
+        write_dirs.insert(Path::new(raw), false);
     }
+
+    let mut writable_dirs = PinnedPaths::new();
     let dev = Path::new("/dev");
     let mut auto_allow_dev = write_requested && !cli.write_no_dev;
-    for (raw, allow_missing) in write_dirs {
-        let path = Path::new(raw);
+    for (path, allow_missing) in write_dirs {
         let kind = if allow_missing {
             "--write-preset directory"
         } else {
@@ -317,103 +332,62 @@ fn build_landlock_config_for_args(
         }
     }
 
+    let mut exec_allow = PinnedPaths::new();
     if exec_requested {
         let mut context = ExecContext::from_env(std::env::vars_os());
-        if let Some(program) = effective_cmd.first() {
+        // Inspect the main command first, exactly once, even when listed explicitly.
+        let main = cli.cmd.first();
+        let explicit_main = main.filter(|program| cli.exec_allow.contains(program));
+        if let Some(program) = main
+            && explicit_main.is_none()
+        {
             context.insert_exec_path(&mut exec_allow, ExecAllowMode::Auto, program)?;
         }
         // Explicit entries may be launched later by a different libc.
         context.shell_fallback = true;
-        for raw in distinct_path_options(&cli.exec_allow) {
-            let path = landlock_exec_path_option("--exec-allow PATH", raw)?;
+        let explicit = explicit_main.into_iter().chain(&cli.exec_allow);
+        for path in distinct_paths(explicit) {
             context.insert_exec_path(&mut exec_allow, ExecAllowMode::Strict, path)?;
         }
     }
 
-    for raw in distinct_path_options(&cli.device_ioctl_allow) {
-        let path = landlock_absolute_path_option("--device-ioctl-allow PATH", raw)?;
-        insert_landlock_device_ioctl_path(&mut device_ioctl_allow, path)?;
+    let mut device_ioctl_allow = PinnedPaths::new();
+    for raw in distinct_paths(&cli.device_ioctl_allow) {
+        insert_landlock_device_ioctl_path(&mut device_ioctl_allow, Path::new(raw))?;
     }
 
-    let writable_dirs = writable_dirs.into_values().collect();
-    let exec_allow_paths = exec_allow.into_values().collect();
-    let device_ioctl_allow_paths = device_ioctl_allow.into_values().collect();
     let dev_dir = if auto_allow_dev {
         pin_writable_dir(dev, true, "default writable directory")?
     } else {
         None
     };
 
-    let bind_tcp_ports = unique_ports("--bind-tcp-allow", &cli.bind_tcp_allow)?;
-    let connect_tcp_ports = unique_ports("--connect-tcp-allow", &cli.connect_tcp_allow)?;
-
     Ok(Some(LandlockConfig {
         write_requested,
         warn_only: cli.restrict_warn_only,
         preset_names,
-        writable_dirs,
+        writable_dirs: writable_dirs.into_values().collect(),
         dev_dir,
-        bind_tcp_ports,
-        connect_tcp_ports,
+        bind_tcp_ports: unique_ports(&cli.bind_tcp_allow),
+        connect_tcp_ports: unique_ports(&cli.connect_tcp_allow),
         scope_signals: cli.scope_signals,
         scope_abstract_unix: cli.scope_abstract_unix,
         exec_requested,
-        exec_allow_paths,
-        device_ioctl_allow_paths,
+        exec_allow_paths: exec_allow.into_values().collect(),
+        device_ioctl_allow_paths: device_ioctl_allow.into_values().collect(),
     }))
 }
 
-fn distinct_path_options(paths: &[String]) -> impl Iterator<Item = &str> {
+fn distinct_paths<T: Copy + Ord>(paths: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
     let mut seen = BTreeSet::new();
-    paths
-        .iter()
-        .map(String::as_str)
-        .filter(move |path| seen.insert(*path))
+    paths.into_iter().filter(move |path| seen.insert(*path))
 }
 
-fn unique_ports(option: &str, raw_ports: &[u16]) -> Result<Vec<u16>> {
-    let mut ports = Vec::with_capacity(raw_ports.len());
-    for &port in raw_ports {
-        ports.push(validate_port(option, port).map_err(Error::usage)?);
-    }
+fn unique_ports(raw_ports: &[NonZeroU16]) -> Vec<NonZeroU16> {
+    let mut ports = raw_ports.to_vec();
     ports.sort_unstable();
     ports.dedup();
-    Ok(ports)
-}
-
-fn landlock_path_option<'a>(option: &str, raw: &'a str) -> Result<&'a str> {
-    if raw.is_empty() {
-        return Err(Error::usage(format!("{option} cannot be empty")));
-    }
-    if raw != raw.trim() {
-        return Err(Error::usage(format!(
-            "{option} cannot have surrounding whitespace: '{}'",
-            escape_str(raw)
-        )));
-    }
-    Ok(raw)
-}
-
-fn landlock_absolute_path_option<'a>(option: &str, raw: &'a str) -> Result<&'a str> {
-    let path = landlock_path_option(option, raw)?;
-    if !Path::new(path).is_absolute() {
-        return Err(Error::usage(format!(
-            "{option} must be absolute: '{}'",
-            escape_str(path)
-        )));
-    }
-    Ok(path)
-}
-
-fn landlock_exec_path_option<'a>(option: &str, raw: &'a str) -> Result<&'a str> {
-    let path = landlock_path_option(option, raw)?;
-    if path.contains('/') && !Path::new(path).is_absolute() {
-        return Err(Error::usage(format!(
-            "{option} must be absolute when it contains '/': '{}'",
-            escape_str(path)
-        )));
-    }
-    Ok(path)
+    ports
 }
 
 const fn preset_paths(preset: WritePreset) -> &'static [&'static str] {
@@ -444,20 +418,15 @@ impl ExecContext {
         }
     }
 
-    fn search_path(&self, default: impl FnOnce() -> OsString) -> OsString {
-        self.environment
-            .get(std::ffi::OsStr::new("PATH"))
-            .cloned()
-            .unwrap_or_else(default)
+    fn search_path(&self, default: impl FnOnce() -> OsString) -> Cow<'_, OsStr> {
+        match self.environment.get(OsStr::new("PATH")) {
+            Some(path) => Cow::Borrowed(path),
+            None => Cow::Owned(default()),
+        }
     }
 
-    fn path(&self, path: &Path) -> PathBuf {
-        if path.is_relative()
-            && let Some(cwd) = &self.cwd
-        {
-            return cwd.join(path);
-        }
-        path.to_path_buf()
+    fn path(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.cwd.as_deref().unwrap_or(Path::new("")).join(path)
     }
 
     fn insert_exec_path(
@@ -468,14 +437,10 @@ impl ExecContext {
     ) -> Result<()> {
         let mut visited = ExecVisits::new();
         if !raw.contains('/') {
-            let candidates = executable_paths_in_search_path(
-                raw,
-                &self.search_path(default_exec_search_path),
-                self.cwd.as_deref(),
-            );
-            return insert_exec_search_candidates(unique, candidates, &mut visited, mode, self)
+            return self
+                .insert_from_path(unique, raw, &mut visited, mode, default_exec_search_path)
                 .with_context(|| {
-                    format!("resolve exec allow path '{}' from PATH", escape_str(raw))
+                    format!("resolve exec allow path '{}' from PATH", raw.escape_debug())
                 });
         }
         let Some(resolved) = resolve_exec_allow_path(Path::new(raw), mode)? else {
@@ -483,65 +448,60 @@ impl ExecContext {
         };
         insert_resolved_exec_path(unique, resolved, &mut visited, mode, self).map(|_| ())
     }
-}
 
-type ExecVisits = BTreeMap<(PathBuf, ExecContext), Option<EnvLibc>>;
+    fn search_candidates(
+        &self,
+        raw: &str,
+        search_path: &OsStr,
+    ) -> impl Iterator<Item = (PathBuf, Result<ResolvedExecAllowPath>)> {
+        distinct_paths(search_path.as_bytes().split(|&b| b == b':')).filter_map(move |dir| {
+            let mut path = self.path(OsStr::from_bytes(dir));
+            path.push(raw);
+            let candidate = resolve_exec_allow_path(&path, ExecAllowMode::Auto).transpose()?;
+            Some((path, candidate))
+        })
+    }
 
-fn insert_exec_search_candidates(
-    unique: &mut PinnedPaths,
-    candidates: Vec<PathBuf>,
-    visited: &mut ExecVisits,
-    mode: ExecAllowMode,
-    context: &ExecContext,
-) -> Result<()> {
-    // execvp can fall back to another candidate. An unreadable or otherwise
-    // uninspectable candidate must not prevent a different match from running.
-    // Keep only discovered file grants; never grant a containing directory.
-    let mut found = false;
-    let mut last_error = None;
-    for path in candidates {
-        let result = (|| {
-            if let Some(resolved) = resolve_exec_allow_path(&path, ExecAllowMode::Auto)? {
-                insert_resolved_exec_path(unique, resolved, visited, ExecAllowMode::Auto, context)?;
-                found = true;
-            }
-            Ok::<(), Error>(())
-        })();
-        if let Err(err) = result {
-            logging::debug(format_args!(
-                "skip interpreter discovery for PATH candidate '{}': {err}",
-                escape_path(&path)
-            ));
-            if mode == ExecAllowMode::Strict && !found {
-                found = exec_candidate_already_pinned(unique, &path);
-                last_error = Some(err);
+    fn insert_from_path(
+        &self,
+        unique: &mut PinnedPaths,
+        raw: &str,
+        visited: &mut ExecVisits,
+        mode: ExecAllowMode,
+        default: impl FnOnce() -> OsString,
+    ) -> Result<()> {
+        // An explicit name needs one fully inspected match. Keep looking even
+        // after success because execvp may fall back to another candidate.
+        let mut found = false;
+        let mut first_error = None;
+        let search_path = self.search_path(default);
+        for (path, candidate) in self.search_candidates(raw, &search_path) {
+            match candidate.and_then(|resolved| {
+                insert_resolved_exec_path(unique, resolved, visited, mode, self)
+            }) {
+                Ok(_) => found = true,
+                Err(err) => {
+                    logging::debug(format_args!(
+                        "skip interpreter discovery for PATH candidate '{}': {err}",
+                        escape_path(&path)
+                    ));
+                    first_error.get_or_insert(err);
+                }
             }
         }
+        if mode == ExecAllowMode::Strict && !found {
+            return Err(first_error.unwrap_or_else(|| Error::msg("no executable PATH candidate")));
+        }
+        Ok(())
     }
-    if mode == ExecAllowMode::Strict && !found {
-        return Err(
-            last_error.unwrap_or_else(|| Error::msg("no executable PATH candidate remains"))
-        );
-    }
-    Ok(())
 }
 
-fn exec_candidate_already_pinned(unique: &PinnedPaths, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let Ok(target) = std::fs::metadata(path) else {
-        return false;
-    };
-    let pinned = unique.values().any(|pinned| {
-        pinned
-            .metadata()
-            .is_ok_and(|known| known.dev() == target.dev() && known.ino() == target.ino())
-    });
-    // A bind mount can expose a previously pinned inode with different mount flags.
-    pinned
-        && CString::new(path.as_os_str().as_bytes())
-            .is_ok_and(|raw| sys::may_execute_at(libc::AT_FDCWD, &raw) == Ok(true))
+enum ExecVisit {
+    Unresolved,
+    Resolved(Option<EnvLibc>),
 }
+
+type ExecVisits = BTreeMap<(PathBuf, ExecContext), ExecVisit>;
 
 fn insert_resolved_exec_path(
     unique: &mut PinnedPaths,
@@ -550,17 +510,27 @@ fn insert_resolved_exec_path(
     mode: ExecAllowMode,
     context: &ExecContext,
 ) -> Result<Option<EnvLibc>> {
-    let visit = (resolved.canonical.clone(), context.clone());
-    if let Some(libc) = visited.get(&visit) {
-        return Ok(*libc);
+    let visit = (resolved.pinned.path().to_owned(), context.clone());
+    match visited.get(&visit) {
+        Some(ExecVisit::Resolved(libc)) => return Ok(*libc),
+        Some(ExecVisit::Unresolved) => bail!(
+            "unresolved executable dependency '{}'",
+            escape_path(&visit.0)
+        ),
+        None => {}
     }
     // env can re-exec a script with a different environment or directory. Bound
     // that graph as well as detecting cycles with identical execution contexts.
     if visited.len() >= 256 {
         bail!("exec interpreter discovery exceeds 256 file/context pairs");
     }
+    // Release any previous descriptor for this path before opening the reader.
+    // Each context still needs its own interpreter discovery on the new pin.
+    let pinned = unique
+        .entry(resolved.pinned.as_bytes().to_vec())
+        .insert_entry(resolved.pinned);
     let interpreter = if is_executable_file(&resolved.metadata) {
-        detect_pinned_exec_interpreter(&resolved.pinned)
+        detect_pinned_exec_interpreter(pinned.get())
     } else {
         Ok(None)
     };
@@ -568,27 +538,26 @@ fn insert_resolved_exec_path(
         Ok(Some(ExecInterpreter::ElfLoader(loader))) => env_libc(loader),
         _ => None,
     };
-    visited.insert(visit, libc);
-    // Pin the executable even when optional interpreter discovery fails. This
-    // applies equally to absolute main commands and PATH candidates; explicitly
-    // listed files still require successful inspection.
-    unique.insert(resolved.pinned.as_bytes().to_vec(), resolved.pinned);
-    let discovery = (|| {
-        if let Some(interpreter) = interpreter? {
-            insert_exec_interpreter(unique, interpreter, visited, mode, context)?;
+    // A cycle or a repeated failed candidate is not a validated PATH match.
+    visited.insert(visit.clone(), ExecVisit::Unresolved);
+    let discovery = match interpreter {
+        Ok(Some(interpreter)) => {
+            insert_exec_interpreter(unique, interpreter, visited, mode, context)
         }
-        Ok(())
-    })();
-    if mode == ExecAllowMode::Auto
-        && let Err(err) = &discovery
-    {
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = discovery {
+        if mode == ExecAllowMode::Strict {
+            return Err(err);
+        }
         logging::debug(format_args!(
             "skip interpreter discovery for executable '{}': {err}",
-            escape_path(&resolved.canonical)
+            escape_path(&visit.0)
         ));
-        return Ok(libc);
     }
-    discovery.map(|()| libc)
+    visited.insert(visit, ExecVisit::Resolved(libc));
+    Ok(libc)
 }
 
 fn insert_exec_interpreter(
@@ -601,16 +570,8 @@ fn insert_exec_interpreter(
     let (path, argument) = match interpreter {
         ExecInterpreter::ShellFallback if !context.shell_fallback => return Ok(()),
         ExecInterpreter::ShellFallback => (EXECVP_FALLBACK_SHELL.into(), None),
-        ExecInterpreter::Candidate(path) | ExecInterpreter::ElfLoader(path) => (path, None),
-        ExecInterpreter::ShebangCandidate { path, argument } => (path, Some(argument)),
-        ExecInterpreter::SearchCandidates(paths) => {
-            return insert_exec_search_candidates(unique, paths, visited, mode, context);
-        }
-        ExecInterpreter::Missing { .. } if mode == ExecAllowMode::Auto => return Ok(()),
-        ExecInterpreter::Missing { command } => bail!(
-            "resolve exec allow path '{}' from shebang PATH",
-            escape_str(&command)
-        ),
+        ExecInterpreter::ElfLoader(path) => (path, None),
+        ExecInterpreter::Shebang(path, argument) => (path, argument),
     };
     insert_landlock_exec_path_candidate(unique, path, argument, visited, mode, context)
 }
@@ -629,7 +590,7 @@ fn insert_landlock_exec_path_candidate(
     if !is_executable_file(&resolved.metadata) {
         bail!(
             "exec interpreter path '{}' is not an executable file",
-            escape_path(&resolved.canonical)
+            escape_path(resolved.pinned.path())
         );
     }
     // Identify aliases from the same pinned object used for the rule, rather
@@ -640,16 +601,35 @@ fn insert_landlock_exec_path_candidate(
     });
     let libc = insert_resolved_exec_path(unique, resolved, visited, mode, context)?;
     if let Some(argument) = env_argument
-        && let Some(command) = parse_env_argument(&argument, context, libc).map_err(Error::msg)?
+        && let Some(EnvShebangCommand { command, context }) =
+            parse_env_argument(&argument, context, libc).map_err(Error::msg)?
     {
-        let interpreter = command.resolve(|| env_default_search_path(libc));
-        insert_exec_interpreter(unique, interpreter, visited, mode, &command.context)?;
+        if command.contains('/') {
+            return insert_landlock_exec_path_candidate(
+                unique,
+                command.into(),
+                None,
+                visited,
+                mode,
+                &context,
+            );
+        }
+        context
+            .insert_from_path(unique, &command, visited, mode, || {
+                env_default_search_path(libc)
+            })
+            .with_context(|| {
+                format!(
+                    "resolve exec allow path '{}' from shebang PATH",
+                    command.escape_debug()
+                )
+            })?;
     }
     Ok(())
 }
 
 fn parse_env_argument(
-    argument: &std::ffi::OsStr,
+    argument: &OsStr,
     context: &ExecContext,
     libc: Option<EnvLibc>,
 ) -> std::result::Result<Option<EnvShebangCommand>, &'static str> {
@@ -665,15 +645,11 @@ fn is_executable_file(metadata: &std::fs::Metadata) -> bool {
     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
 }
 
-fn insert_landlock_device_ioctl_path(unique: &mut PinnedPaths, raw: &str) -> Result<()> {
+fn insert_landlock_device_ioctl_path(unique: &mut PinnedPaths, raw: &Path) -> Result<()> {
     use std::os::unix::fs::FileTypeExt;
 
-    let path = PinnedPath::open(Path::new(raw), PathRuleKind::Any).with_context(|| {
-        format!(
-            "open device ioctl allow path '{}'",
-            escape_path(Path::new(raw))
-        )
-    })?;
+    let path = PinnedPath::open(raw, PathRuleKind::Any)
+        .with_context(|| format!("open device ioctl allow path '{}'", escape_path(raw)))?;
     let metadata = path.metadata().with_context(|| {
         format!(
             "inspect device ioctl allow path '{}'",
@@ -700,7 +676,6 @@ fn pin_writable_dir(raw: &Path, allow_missing: bool, kind: &str) -> Result<Optio
 }
 
 struct ResolvedExecAllowPath {
-    canonical: PathBuf,
     metadata: std::fs::Metadata,
     pinned: PinnedPath,
 }
@@ -725,29 +700,25 @@ fn resolve_exec_allow_path(
                 .with_context(|| format!("open exec allow path '{}'", escape_path(path)));
         }
     };
-    let canonical = pinned.path().to_path_buf();
+    let canonical = pinned.path();
     let metadata = pinned
         .metadata()
-        .with_context(|| format!("inspect exec allow path '{}'", escape_path(&canonical)))?;
+        .with_context(|| format!("inspect exec allow path '{}'", escape_path(canonical)))?;
     if mode == ExecAllowMode::Auto
         && (!is_executable_file(&metadata)
             || !pinned
                 .may_execute()
-                .with_context(|| format!("check exec access to '{}'", escape_path(&canonical)))?)
+                .with_context(|| format!("check exec access to '{}'", escape_path(canonical)))?)
     {
         return Ok(None);
     }
     if !metadata.is_dir() && !metadata.is_file() {
         bail!(
             "exec allow path '{}' is neither a regular file nor a directory",
-            escape_path(&canonical)
+            escape_path(canonical)
         );
     }
-    Ok(Some(ResolvedExecAllowPath {
-        canonical,
-        metadata,
-        pinned,
-    }))
+    Ok(Some(ResolvedExecAllowPath { metadata, pinned }))
 }
 
 fn auto_exec_candidate_is_unavailable(err: &io::Error) -> bool {
@@ -765,26 +736,6 @@ fn auto_exec_candidate_is_unavailable(err: &io::Error) -> bool {
                 | libc::ENAMETOOLONG
         )
     )
-}
-
-fn executable_paths_in_search_path(
-    raw: &str,
-    search_path: &OsString,
-    relative_to: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    for dir in std::env::split_paths(&search_path) {
-        let candidate = if dir.is_relative() {
-            relative_to.map_or_else(|| dir.join(raw), |base| base.join(&dir).join(raw))
-        } else {
-            dir.join(raw)
-        };
-        // Effective execute access is checked on the pinned candidate during resolution.
-        if std::fs::metadata(&candidate).is_ok_and(|metadata| is_executable_file(&metadata)) {
-            candidates.push(candidate);
-        }
-    }
-    candidates
 }
 
 const MUSL_EXEC_PATH: &str = "/usr/local/bin:/bin:/usr/bin";
@@ -838,14 +789,8 @@ fn standard_search_path() -> OsString {
     if written == 0 || written > buf.len() {
         return fallback();
     }
-    buf.truncate(written.saturating_sub(1));
+    buf.truncate(written - 1); // confstr counts the terminating NUL.
     OsString::from_vec(buf)
-}
-
-#[cfg(test)]
-fn detect_exec_interpreter(path: &Path) -> Result<Option<ExecInterpreter>> {
-    let pinned = PinnedPath::open(path, PathRuleKind::Any).context("pin interpreter fixture")?;
-    detect_pinned_exec_interpreter(&pinned)
 }
 
 fn detect_pinned_exec_interpreter(pinned: &PinnedPath) -> Result<Option<ExecInterpreter>> {
@@ -858,8 +803,11 @@ fn detect_pinned_exec_interpreter(pinned: &PinnedPath) -> Result<Option<ExecInte
     })?;
     let prefix = read_file_prefix_from(&mut file, LINUX_BINPRM_BUF_SIZE)
         .with_context(|| format!("read exec allow file '{}'", escape_path(path)))?;
-    if let Some(interpreter) = ExecInterpreter::from_shebang(&prefix) {
-        return Ok(Some(interpreter));
+    if let Some((path, argument)) = parse_shebang(&prefix) {
+        return Ok(Some(ExecInterpreter::Shebang(
+            path,
+            argument.map(OsStr::to_owned),
+        )));
     }
     if prefix.starts_with(ELF_MAGIC) {
         return Ok(
@@ -897,84 +845,21 @@ fn read_file_prefix_from(file: &mut File, max_len: usize) -> io::Result<Vec<u8>>
     Ok(buf)
 }
 
-#[cfg(test)]
-fn parse_shebang_exec_paths(bytes: &[u8]) -> Vec<String> {
-    ExecInterpreter::from_shebang(bytes)
-        .map(ExecInterpreter::into_display_paths)
-        .unwrap_or_default()
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 enum ExecInterpreter {
     ShellFallback,
     ElfLoader(PathBuf),
-    Candidate(PathBuf),
-    ShebangCandidate { path: PathBuf, argument: OsString },
-    SearchCandidates(Vec<PathBuf>),
-    Missing { command: String },
+    Shebang(PathBuf, Option<OsString>),
 }
 
-impl ExecInterpreter {
-    fn from_shebang(bytes: &[u8]) -> Option<Self> {
-        let (path, argument) = parse_shebang(bytes)?;
-        Some(if argument.is_empty() {
-            Self::Candidate(path)
-        } else {
-            Self::ShebangCandidate {
-                path,
-                argument: OsString::from_vec(argument.to_vec()),
-            }
-        })
-    }
-
-    #[cfg(test)]
-    fn into_display_paths(self) -> Vec<String> {
-        match self {
-            Self::ShellFallback => vec![EXECVP_FALLBACK_SHELL.into()],
-            Self::Candidate(path) | Self::ElfLoader(path) => {
-                vec![path.to_string_lossy().into_owned()]
-            }
-            Self::ShebangCandidate { path, argument } => {
-                let mut paths = vec![path.to_string_lossy().into_owned()];
-                if is_env_interpreter(path.as_os_str().as_bytes()) {
-                    let inherited = ExecContext::from_env([]);
-                    match parse_env_argument(&argument, &inherited, None) {
-                        Ok(Some(command)) => paths.extend(command.into_display_paths(&inherited)),
-                        Ok(None) => {}
-                        Err(reason) => paths.push(reason.to_owned()),
-                    }
-                }
-                paths
-            }
-            Self::SearchCandidates(paths) => paths
-                .into_iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-            Self::Missing { command } => vec![command],
-        }
-    }
-}
-
-fn parse_shebang(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
-    if !bytes.starts_with(b"#!") {
-        return None;
-    }
-
-    // Linux binfmt_script only makes the first BINPRM_BUF_SIZE bytes visible.
-    // A terminator at byte 255 is usable; one at byte 256 is already invisible.
-    let visible_len = bytes.len().min(LINUX_BINPRM_BUF_SIZE);
-    let visible = &bytes[..visible_len];
-    let line = if let Some(end) = visible.iter().position(|byte| *byte == b'\n' || *byte == 0) {
-        &visible[2..end]
-    } else if bytes.len() < LINUX_BINPRM_BUF_SIZE || shebang_interpreter_is_terminated(visible) {
-        // Linux replaces the last byte of a full buffer with NUL before
-        // passing the optional argument to the interpreter.
-        &visible[2..visible.len().min(LINUX_BINPRM_BUF_SIZE - 1)]
-    } else {
-        &[]
+fn parse_shebang(bytes: &[u8]) -> Option<(PathBuf, Option<&OsStr>)> {
+    let visible = &bytes[..bytes.len().min(LINUX_BINPRM_BUF_SIZE)];
+    let body = visible.strip_prefix(b"#!")?;
+    let (line, truncated) = match body.iter().position(|&byte| matches!(byte, b'\n' | 0)) {
+        Some(end) => (&body[..end], false),
+        None => (body, visible.len() == LINUX_BINPRM_BUF_SIZE),
     };
-
-    let line = trim_shebang_space_start(trim_shebang_space_end(line));
+    let line = trim_shebang_space_start(line);
     if line.is_empty() {
         return None;
     }
@@ -983,8 +868,19 @@ fn parse_shebang(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
         .position(|&byte| is_shebang_space(byte))
         .unwrap_or(line.len());
     let (interpreter, tail) = line.split_at(split);
+    // A full buffer needs a visible separator after the interpreter.
+    // Linux replaces the last byte with NUL, even if it is that separator.
+    let tail = if truncated {
+        tail.split_last()?.1
+    } else {
+        tail
+    };
     let path = filesystem_interpreter_path(OsString::from_vec(interpreter.to_vec()));
-    Some((path, trim_shebang_space_start(tail)))
+    let argument = trim_shebang_space_start(trim_shebang_space_end(tail));
+    Some((
+        path,
+        (!argument.is_empty()).then(|| OsStr::from_bytes(argument)),
+    ))
 }
 
 fn filesystem_interpreter_path(path: OsString) -> PathBuf {
@@ -1004,10 +900,6 @@ fn is_env_interpreter(path: &[u8]) -> bool {
 }
 
 fn is_env_executable(invoked: &Path, metadata: &std::fs::Metadata) -> bool {
-    #[cfg(test)]
-    if let Some((env, shell)) = TEST_ENV_IDENTITY_PATHS.with(|paths| paths.borrow().clone()) {
-        return env_reference_matches(invoked, metadata, &env, &shell);
-    }
     ENV_INTERPRETER_PATHS.iter().any(|path| {
         env_reference_matches(
             invoked,
@@ -1035,22 +927,10 @@ fn env_reference_matches(
     }
     // A multicall executable selects its env applet by the invoked basename.
     // For an alias with another name, keep recognizing standalone env binaries.
-    let name = Some(std::ffi::OsStr::new("env"));
+    let name = Some(OsStr::new("env"));
     invoked.file_name() == name
         || (std::fs::canonicalize(env).is_ok_and(|path| path.file_name() == name)
             && !same_file(shell))
-}
-
-fn shebang_interpreter_is_terminated(visible: &[u8]) -> bool {
-    let Some(line) = visible.get(2..) else {
-        return false;
-    };
-    let Some(interpreter_start) = line.iter().position(|byte| !is_shebang_space(*byte)) else {
-        return false;
-    };
-    line[interpreter_start..]
-        .iter()
-        .any(|byte| is_shebang_space(*byte) || *byte == 0)
 }
 
 const fn is_shebang_space(byte: u8) -> bool {
@@ -1086,18 +966,13 @@ struct EnvShebangOptions {
     invalid_signal_disposition: bool,
 }
 
-enum EnvSplitExpansion<'a> {
-    Value(&'a str),
-    Unset,
-}
-
 enum EnvOptionAction {
     Continue,
     SplitString(String),
     NoCommand,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 enum EnvValueOption {
     Argv0,
     Chdir,
@@ -1105,206 +980,104 @@ enum EnvValueOption {
     Unset,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 enum EnvLongOption {
     WithValue(EnvValueOption),
     BlockSignal,
-    Debug,
-    DefaultSignal,
-    Help,
+    SignalDisposition,
     IgnoreEnvironment,
-    IgnoreSignal,
-    ListSignalHandling,
-    Null,
-    Version,
+    Flag,
+    NoCommand,
 }
 
-const ENV_LONG_OPTIONS: &[(EnvLongOption, &str)] = &[
-    (EnvLongOption::WithValue(EnvValueOption::Argv0), "argv0"),
-    (EnvLongOption::BlockSignal, "block-signal"),
-    (EnvLongOption::WithValue(EnvValueOption::Chdir), "chdir"),
-    (EnvLongOption::Debug, "debug"),
-    (EnvLongOption::DefaultSignal, "default-signal"),
-    (EnvLongOption::Help, "help"),
-    (EnvLongOption::IgnoreEnvironment, "ignore-environment"),
-    (EnvLongOption::IgnoreSignal, "ignore-signal"),
-    (EnvLongOption::ListSignalHandling, "list-signal-handling"),
-    (EnvLongOption::Null, "null"),
-    (
-        EnvLongOption::WithValue(EnvValueOption::SplitString),
-        "split-string",
-    ),
-    (EnvLongOption::WithValue(EnvValueOption::Unset), "unset"),
-    (EnvLongOption::Version, "version"),
-];
+fn classify_env_long_option(name: &str) -> EnvLongOption {
+    use EnvLongOption::{
+        BlockSignal, Flag, IgnoreEnvironment, NoCommand, SignalDisposition, WithValue,
+    };
+    const OPTIONS: &[(&str, EnvLongOption)] = &[
+        ("argv0", WithValue(EnvValueOption::Argv0)),
+        ("block-signal", BlockSignal),
+        ("chdir", WithValue(EnvValueOption::Chdir)),
+        ("debug", Flag),
+        ("default-signal", SignalDisposition),
+        ("help", NoCommand),
+        ("ignore-environment", IgnoreEnvironment),
+        ("ignore-signal", SignalDisposition),
+        ("list-signal-handling", Flag),
+        ("null", NoCommand),
+        ("split-string", WithValue(EnvValueOption::SplitString)),
+        ("unset", WithValue(EnvValueOption::Unset)),
+        ("version", NoCommand),
+    ];
 
-impl EnvShebangCommand {
-    fn resolve(&self, default_search_path: impl FnOnce() -> OsString) -> ExecInterpreter {
-        if self.command.contains('/') {
-            return ExecInterpreter::Candidate(self.context.path(Path::new(&self.command)));
-        }
-        let candidates = executable_paths_in_search_path(
-            &self.command,
-            &self.context.search_path(default_search_path),
-            self.context.cwd.as_deref(),
-        );
-        if candidates.is_empty() {
-            ExecInterpreter::Missing {
-                command: self.command.clone(),
-            }
-        } else {
-            ExecInterpreter::SearchCandidates(candidates)
-        }
+    // Abbreviations must match exactly one name.
+    let mut matches = OPTIONS.iter().filter(|(key, _)| key.starts_with(name));
+    match (matches.next(), matches.next()) {
+        (Some(&(_, option)), None) => option,
+        _ => NoCommand,
     }
+}
 
-    #[cfg(test)]
-    fn into_display_paths(self, inherited: &ExecContext) -> Vec<String> {
-        let path = std::ffi::OsStr::new("PATH");
-        if !self.command.contains('/')
-            && self.context.cwd == inherited.cwd
-            && self.context.environment.get(path) == inherited.environment.get(path)
-        {
-            vec![self.command]
-        } else {
-            self.resolve(standard_search_path).into_display_paths()
-        }
-    }
+fn is_env_space(ch: char) -> bool {
+    // GNU env includes vertical tab in its ASCII whitespace.
+    ch.is_ascii_whitespace() || ch == '\x0b'
 }
 
 fn split_env_split_string(raw: &str, context: &ExecContext) -> Option<Vec<String>> {
-    // GNU env expands ${VAR} while splitting -S. Environment-mutating options
-    // parsed later, such as -i/--ignore-environment and -u/--unset, do not
-    // affect this expansion pass.
     let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_field = false;
+    // An empty quoted field is an argument. An unset variable on its own is not.
+    let mut field = None::<String>;
     let mut quote = None;
-    let mut escaped = false;
-
-    let mut idx = 0usize;
-    while idx < raw.len() {
-        let ch = raw[idx..].chars().next()?;
-        idx += ch.len_utf8();
-        if escaped {
-            match ch {
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        // Inside single quotes only backslash and single quote can be escaped.
+        if ch == '\\' && (quote != Some('\'') || chars.as_str().starts_with(['\\', '\''])) {
+            let literal = match chars.next()? {
                 '_' if quote.is_none() => {
-                    if in_field {
-                        fields.push(std::mem::take(&mut current));
-                        in_field = false;
-                    }
+                    fields.extend(field.take());
+                    continue;
                 }
-                '_' => {
-                    current.push(' ');
-                    in_field = true;
-                }
-                'c' if quote.is_none() => {
-                    escaped = false;
-                    break;
-                }
-                'n' => {
-                    current.push('\n');
-                    in_field = true;
-                }
-                't' => {
-                    current.push('\t');
-                    in_field = true;
-                }
-                'r' => {
-                    current.push('\r');
-                    in_field = true;
-                }
-                'f' => {
-                    current.push('\x0c');
-                    in_field = true;
-                }
-                'v' => {
-                    current.push('\x0b');
-                    in_field = true;
-                }
-                '\\' | '\'' | '"' | '$' | '#' => {
-                    current.push(ch);
-                    in_field = true;
-                }
+                'c' if quote.is_none() => break,
+                '_' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'f' => '\x0c',
+                'v' => '\x0b',
+                escaped @ ('\\' | '\'' | '"' | '$' | '#') => escaped,
                 _ => return None,
+            };
+            field.get_or_insert_default().push(literal);
+            continue;
+        }
+        if ch == '$' && quote != Some('\'') {
+            // GNU env expands variables before processing -i, -u or assignments.
+            let (name, rest) = chars.as_str().strip_prefix('{')?.split_once('}')?;
+            if !is_env_variable_name(name) {
+                return None;
             }
-            escaped = false;
-            continue;
-        }
-        // GNU env still recognizes escaped quotes and backslashes inside
-        // single quotes; its other escape sequences remain literal there.
-        if ch == '\\'
-            && (quote != Some('\'') || raw[idx..].starts_with('\\') || raw[idx..].starts_with('\''))
-        {
-            escaped = true;
-            continue;
-        }
-        if quote != Some('\'') && ch == '$' {
-            match expand_env_split_variable(raw, &mut idx, context)? {
-                EnvSplitExpansion::Value(value) => {
-                    current.push_str(value);
-                    in_field = true;
-                }
-                EnvSplitExpansion::Unset => {}
+            if let Some(value) = context.environment.get(OsStr::new(name)) {
+                field.get_or_insert_default().push_str(value.to_str()?);
             }
+            chars = rest.chars();
             continue;
         }
-        if let Some(active_quote) = quote {
-            if ch == active_quote {
-                quote = None;
-            } else {
-                current.push(ch);
+        match quote {
+            Some(active) if ch == active => quote = None,
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                field.get_or_insert_default();
             }
-            in_field = true;
-            continue;
+            None if ch == '#' && field.is_none() => break,
+            None if is_env_space(ch) => fields.extend(field.take()),
+            _ => field.get_or_insert_default().push(ch),
         }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            in_field = true;
-            continue;
-        }
-        if ch == '#' && !in_field {
-            break;
-        }
-        // GNU env also treats an unquoted vertical tab as a field separator.
-        if ch.is_ascii_whitespace() || ch == '\x0b' {
-            if in_field {
-                fields.push(std::mem::take(&mut current));
-                in_field = false;
-            }
-            continue;
-        }
-        current.push(ch);
-        in_field = true;
     }
-
-    if escaped || quote.is_some() {
+    if quote.is_some() {
         return None;
     }
-    if in_field {
-        fields.push(current);
-    }
+    fields.extend(field);
     Some(fields)
-}
-
-fn expand_env_split_variable<'a>(
-    raw: &str,
-    idx: &mut usize,
-    context: &'a ExecContext,
-) -> Option<EnvSplitExpansion<'a>> {
-    if !raw[*idx..].starts_with('{') {
-        return None;
-    }
-    let name_start = *idx + 1;
-    let name_end = name_start + raw[name_start..].find('}')?;
-    let name = &raw[name_start..name_end];
-    if !is_env_variable_name(name) {
-        return None;
-    }
-    *idx = name_end + 1;
-    Some(match context.environment.get(std::ffi::OsStr::new(name)) {
-        Some(value) => EnvSplitExpansion::Value(value.to_str()?),
-        None => EnvSplitExpansion::Unset,
-    })
 }
 
 fn is_env_variable_name(name: &str) -> bool {
@@ -1323,102 +1096,63 @@ fn env_shebang_command(
     libc: Option<EnvLibc>,
 ) -> std::result::Result<Option<EnvShebangCommand>, &'static str> {
     // Linux supplies the entire optional shebang argument as one argv entry.
-    let mut fields = vec![argument.to_owned()];
+    let mut fields = VecDeque::from([argument.to_owned()]);
     let mut options = EnvShebangOptions {
         libc,
         ..EnvShebangOptions::default()
     };
-    let mut idx = 0usize;
     let mut split_steps = 0;
 
-    while idx < fields.len() {
-        let arg = fields[idx].as_str();
-        idx += 1;
-        if matches!(arg, "--" | "-") {
-            let operands_start = if arg == "-" { idx - 1 } else { idx };
-            return Ok(env_shebang_command_operands(
-                &fields[operands_start..],
-                options,
-                inherited,
-            ));
-        }
-        if arg.starts_with('-') {
-            let action = if arg.starts_with("--") {
-                env_long_option_action(arg, &fields, &mut idx, &mut options)
-            } else {
-                env_short_option_action(arg, &fields, &mut idx, &mut options)
-            };
-            match action {
-                EnvOptionAction::Continue => continue,
-                EnvOptionAction::NoCommand => return Ok(None),
-                EnvOptionAction::SplitString(split) => {
-                    // Variables can expand back to the same -S argument. Keep
-                    // reparsing iterative and bounded, including long options.
-                    split_steps += 1;
-                    if split_steps > 32 {
-                        return Err("env split-string expansion exceeds 32 steps");
-                    }
-                    let Some(mut expanded) = split_env_split_string(&split, inherited) else {
-                        return Ok(None);
-                    };
-                    expanded.extend(fields.drain(idx..));
-                    fields = expanded;
-                    idx = 0;
-                    continue;
+    while let Some(arg) = fields.pop_front_if(|arg| arg.starts_with('-') && arg != "-") {
+        let action = match arg.strip_prefix("--") {
+            Some("") => break,
+            Some(body) => env_long_option_action(body, &mut fields, &mut options),
+            None => env_short_option_action(&arg, &mut fields, &mut options),
+        };
+        match action {
+            EnvOptionAction::Continue => {}
+            EnvOptionAction::NoCommand => return Ok(None),
+            EnvOptionAction::SplitString(split) => {
+                // Variables can expand back to the same -S argument.
+                split_steps += 1;
+                if split_steps > 32 {
+                    return Err("env split-string expansion exceeds 32 steps");
                 }
+                let Some(mut expanded) = split_env_split_string(&split, inherited) else {
+                    return Ok(None);
+                };
+                expanded.extend(fields);
+                fields = expanded.into();
             }
         }
-        return Ok(env_shebang_command_operands(
-            &fields[idx - 1..],
-            options,
-            inherited,
-        ));
     }
-    Ok(None)
+    Ok(env_shebang_command_operands(fields, options, inherited))
 }
 
 fn env_long_option_action(
-    arg: &str,
-    fields: &[String],
-    idx: &mut usize,
+    body: &str,
+    fields: &mut VecDeque<String>,
     options: &mut EnvShebangOptions,
 ) -> EnvOptionAction {
-    let Some((option, value)) = classify_env_long_option(arg) else {
-        return EnvOptionAction::NoCommand;
-    };
-
-    match option {
-        EnvLongOption::WithValue(option) => {
-            env_value_option_action(option, value, fields, idx, options)
-        }
-        EnvLongOption::IgnoreEnvironment => {
-            if value.is_some() {
-                return EnvOptionAction::NoCommand;
-            }
+    let (name, value) = body
+        .split_once('=')
+        .map_or((body, None), |(name, value)| (name, Some(value)));
+    match classify_env_long_option(name) {
+        EnvLongOption::WithValue(option) => env_value_option_action(option, value, fields, options),
+        EnvLongOption::IgnoreEnvironment if value.is_none() => {
             options.ignore_environment = true;
             EnvOptionAction::Continue
         }
+        EnvLongOption::Flag if value.is_none() => EnvOptionAction::Continue,
         EnvLongOption::BlockSignal => validate_env_signal_option(value, true, options),
-        EnvLongOption::DefaultSignal | EnvLongOption::IgnoreSignal => {
-            validate_env_signal_option(value, false, options)
-        }
-        EnvLongOption::Help | EnvLongOption::Null | EnvLongOption::Version => {
-            EnvOptionAction::NoCommand
-        }
-        EnvLongOption::Debug | EnvLongOption::ListSignalHandling => {
-            if value.is_some() {
-                EnvOptionAction::NoCommand
-            } else {
-                EnvOptionAction::Continue
-            }
-        }
+        EnvLongOption::SignalDisposition => validate_env_signal_option(value, false, options),
+        _ => EnvOptionAction::NoCommand,
     }
 }
 
 fn env_short_option_action(
     arg: &str,
-    fields: &[String],
-    idx: &mut usize,
+    fields: &mut VecDeque<String>,
     options: &mut EnvShebangOptions,
 ) -> EnvOptionAction {
     let mut chars = arg[1..].chars();
@@ -1437,7 +1171,7 @@ fn env_short_option_action(
         };
         let tail = chars.as_str();
         let attached = (!tail.is_empty()).then_some(tail);
-        return env_value_option_action(option, attached, fields, idx, options);
+        return env_value_option_action(option, attached, fields, options);
     }
     EnvOptionAction::Continue
 }
@@ -1445,47 +1179,34 @@ fn env_short_option_action(
 fn env_value_option_action(
     option: EnvValueOption,
     attached: Option<&str>,
-    fields: &[String],
-    idx: &mut usize,
+    fields: &mut VecDeque<String>,
     options: &mut EnvShebangOptions,
 ) -> EnvOptionAction {
-    let value = if let Some(value) = attached {
-        value
-    } else {
-        let Some(next) = fields.get(*idx) else {
-            return EnvOptionAction::NoCommand;
-        };
-        *idx += 1;
-        next.as_str()
+    let Some(value) = attached.map(str::to_owned).or_else(|| fields.pop_front()) else {
+        return EnvOptionAction::NoCommand;
     };
     match option {
         EnvValueOption::Argv0 => {}
-        EnvValueOption::Chdir => options.chdir = Some(value.to_owned()),
-        EnvValueOption::SplitString => return EnvOptionAction::SplitString(value.to_owned()),
-        EnvValueOption::Unset => options.unset_names.push(value.to_owned()),
+        EnvValueOption::Chdir => options.chdir = Some(value),
+        EnvValueOption::SplitString => return EnvOptionAction::SplitString(value),
+        EnvValueOption::Unset => options.unset_names.push(value),
     }
     EnvOptionAction::Continue
 }
 
 fn env_shebang_command_operands(
-    fields: &[String],
-    mut options: EnvShebangOptions,
+    mut fields: VecDeque<String>,
+    options: EnvShebangOptions,
     inherited: &ExecContext,
 ) -> Option<EnvShebangCommand> {
-    if options.invalid_signal_disposition {
+    if fields.is_empty() || options.invalid_signal_disposition {
         return None;
     }
-    // GNU env accepts one leading '-' operand to clear the environment,
-    // including after '--'. It also ends option parsing, unlike '-i'.
-    let fields = if fields.first().is_some_and(|arg| arg == "-") {
-        options.ignore_environment = true;
-        &fields[1..]
-    } else {
-        fields
-    };
     let mut context = inherited.clone();
     context.shell_fallback = !matches!(options.libc, Some(EnvLibc::Musl));
-    if options.ignore_environment {
+    // A leading '-' operand clears the environment even after '--' or '-i'.
+    let dash = fields.pop_front_if(|arg| arg == "-").is_some();
+    if dash || options.ignore_environment {
         // GNU env skips unsets entirely when clearing the environment, even
         // names that would otherwise make unsetenv fail.
         context.environment = Rc::default();
@@ -1494,53 +1215,21 @@ fn env_shebang_command_operands(
             if !valid_env_unset_name(name) {
                 return None;
             }
-            Rc::make_mut(&mut context.environment).remove(std::ffi::OsStr::new(name));
+            Rc::make_mut(&mut context.environment).remove(OsStr::new(name));
         }
     }
-    for arg in fields.iter().map(String::as_str) {
-        if let Some((name, value)) = arg.split_once('=') {
+    for command in fields {
+        if let Some((name, value)) = command.split_once('=') {
             Rc::make_mut(&mut context.environment).insert(name.into(), value.into());
             continue;
         }
-        return finish_env_shebang_command(arg, context, inherited, options.chdir.as_deref());
+        // Only the final -C applies, relative to the inherited working directory.
+        if let Some(dir) = options.chdir {
+            context.cwd = Some(env_chdir(&dir, inherited)?);
+        }
+        return Some(EnvShebangCommand { command, context });
     }
     None
-}
-
-fn finish_env_shebang_command(
-    command: &str,
-    mut options: ExecContext,
-    inherited: &ExecContext,
-    chdir: Option<&str>,
-) -> Option<EnvShebangCommand> {
-    // GNU env applies only the final -C/--chdir, relative to the inherited
-    // working directory. Earlier directory arguments need not be accessible.
-    if let Some(dir) = chdir {
-        options.cwd = Some(env_chdir(dir, inherited)?);
-    }
-    Some(EnvShebangCommand {
-        command: command.to_owned(),
-        context: options,
-    })
-}
-
-fn classify_env_long_option(arg: &str) -> Option<(EnvLongOption, Option<&str>)> {
-    let body = arg.strip_prefix("--")?;
-    let (name, value) = body
-        .split_once('=')
-        .map_or((body, None), |(name, value)| (name, Some(value)));
-    if name.is_empty() {
-        return None;
-    }
-
-    let mut matches = ENV_LONG_OPTIONS
-        .iter()
-        .filter(|(_, canonical)| canonical.starts_with(name));
-    let &(option, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    Some((option, value))
 }
 
 fn valid_env_unset_name(name: &str) -> bool {
@@ -1551,7 +1240,7 @@ fn env_chdir(dir: &str, inherited: &ExecContext) -> Option<PathBuf> {
     if dir.is_empty() {
         return None;
     }
-    let dir = inherited.path(Path::new(dir));
+    let dir = inherited.path(dir);
     // Looking up "." requires search permission on the directory, as chdir does.
     dir.join(".").metadata().ok()?;
     dir.canonicalize().ok()
@@ -1578,7 +1267,7 @@ fn validate_env_signal_option(
         None => libc::SIGRTMIN(),
     };
     for signal in signals.split(',').filter(|signal| !signal.is_empty()) {
-        let Some(number) = signals::signal_number(signal, rtmin) else {
+        let Some(number) = signals::env_signal_number(signal, rtmin) else {
             return EnvOptionAction::NoCommand;
         };
         let reserved = (32..rtmin).contains(&number);
@@ -1840,19 +1529,34 @@ fn elf_read_error_is_invalid(err: &io::Error) -> bool {
     )
 }
 
-pub(crate) fn bench_parse_elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
-    if !bytes.starts_with(ELF_MAGIC) {
-        return Ok(None);
+pub mod bench_support {
+    use super::{ELF_MAGIC, ElfImage, ElfInterpreter, parse_shebang, read_elf_interpreter};
+    use crate::{Context, Result, bail};
+
+    pub fn resolve_command_args(cmd: &[String], expand_env: bool) -> Result<Vec<String>> {
+        let mut args = cmd.to_vec();
+        super::resolve_command_args(&mut args, expand_env)?;
+        Ok(args)
     }
-    match read_elf_interpreter(ElfImage::Bytes(bytes), bytes)? {
-        ElfInterpreter::Invalid => bail!("invalid ELF executable"),
-        ElfInterpreter::NoInterpreter => Ok(None),
-        ElfInterpreter::Interpreter(path) => path
-            .into_os_string()
-            .into_string()
-            .ok()
-            .map(Some)
-            .context("ELF interpreter path is not valid UTF-8"),
+
+    pub fn parse_shebang_interpreter(bytes: &[u8]) -> Option<String> {
+        parse_shebang(bytes).map(|(path, _)| path.to_string_lossy().into_owned())
+    }
+
+    pub fn parse_elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
+        if !bytes.starts_with(ELF_MAGIC) {
+            return Ok(None);
+        }
+        match read_elf_interpreter(ElfImage::Bytes(bytes), bytes)? {
+            ElfInterpreter::Invalid => bail!("invalid ELF executable"),
+            ElfInterpreter::NoInterpreter => Ok(None),
+            ElfInterpreter::Interpreter(path) => path
+                .into_os_string()
+                .into_string()
+                .ok()
+                .map(Some)
+                .context("ELF interpreter path is not valid UTF-8"),
+        }
     }
 }
 
@@ -1879,6 +1583,39 @@ fn read_elf_bytes<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]
         .and_then(|rest| rest.first_chunk())
         .copied()
         .context("ELF header read out of bounds")
+}
+
+const DEFAULT_STOP_SIGNALS: [libc::c_int; 3] = [SIGTERM, SIGINT, SIGQUIT];
+
+struct SupervisionOptions {
+    pgroup_kill: bool,
+    warn_on_reap: bool,
+    grace_ms: Option<u64>,
+    stop_signal: Option<libc::c_int>,
+}
+
+impl From<Cli> for SupervisionOptions {
+    fn from(cli: Cli) -> Self {
+        Self {
+            pgroup_kill: cli.pgroup_kill,
+            warn_on_reap: cli.warn_on_reap,
+            grace_ms: cli.grace_ms,
+            stop_signal: cli
+                .stop_signal
+                .map(crate::StopSignal::number)
+                .filter(|sig| !DEFAULT_STOP_SIGNALS.contains(sig)),
+        }
+    }
+}
+
+impl SupervisionOptions {
+    fn termination_signals(&self) -> impl Iterator<Item = libc::c_int> {
+        DEFAULT_STOP_SIGNALS.into_iter().chain(self.stop_signal)
+    }
+
+    fn is_termination_signal(&self, sig: libc::c_int) -> bool {
+        self.termination_signals().any(|candidate| candidate == sig)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1912,27 +1649,17 @@ impl ShutdownDeadline {
 const SIGNAL_BATCH_LIMIT: usize = 64;
 const CLEANUP_TIMEOUT_MS: u64 = 500;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Shutdown {
+    #[default]
     Running,
     External,
     Timed(ShutdownDeadline),
     SecondStop,
-    KillSent,
+    Escalated,
 }
 
 impl Shutdown {
-    fn on_termination_signal(self, grace_ms: Option<u64>) -> Self {
-        match self {
-            Self::Running => match grace_ms {
-                None => Self::External,
-                Some(ms) => Self::Timed(ShutdownDeadline::after(Instant::now(), ms)),
-            },
-            Self::Timed(_) => Self::SecondStop,
-            Self::External | Self::SecondStop | Self::KillSent => self,
-        }
-    }
-
     fn escalation_reason(self) -> Option<&'static str> {
         match self {
             Self::SecondStop => Some("second stop signal"),
@@ -1943,20 +1670,43 @@ impl Shutdown {
 }
 
 #[derive(Default)]
+struct SignalDelivery {
+    group: bool,
+    direct: bool,
+}
+
+impl SignalDelivery {
+    fn sent(&self) -> bool {
+        self.group || self.direct
+    }
+}
+
+#[derive(Default)]
 struct ShutdownReport {
+    shutdown: Shutdown,
     first_stop: Option<Instant>,
     main_exit: Option<(i32, Instant)>,
     reaped_secondary: u64,
-    sigkill_sent: bool,
+    sigkill: SignalDelivery,
 }
 
 impl ShutdownReport {
-    fn record_first_stop(&mut self) -> bool {
-        if self.first_stop.is_some() {
-            return false;
+    // Forwarding and diagnostics count toward the same grace period as the service.
+    fn record_stop(&mut self, grace_ms: Option<u64>) -> bool {
+        match self.shutdown {
+            Shutdown::Running => {
+                let started = Instant::now();
+                self.first_stop = Some(started);
+                self.shutdown = match grace_ms {
+                    Some(ms) => Shutdown::Timed(ShutdownDeadline::after(started, ms)),
+                    None => Shutdown::External,
+                };
+                return true;
+            }
+            Shutdown::Timed(_) => self.shutdown = Shutdown::SecondStop,
+            Shutdown::External | Shutdown::SecondStop | Shutdown::Escalated => {}
         }
-        self.first_stop = Some(Instant::now());
-        true
+        false
     }
 
     fn main_exited(&mut self, pid: Pid, status: i32, signal: Option<i32>) {
@@ -1978,10 +1728,10 @@ impl ShutdownReport {
 
 fn cleanup_failed_supervision(child_pid: Pid, use_pgroup: bool) {
     if use_pgroup {
-        send_signal(true, child_pid, SIGKILL as libc::c_int);
+        send_signal(true, child_pid, SIGKILL);
     }
     // The main child may have left its original group since startup.
-    if let Err(err) = send_process_signal(child_pid, SIGKILL as libc::c_int)
+    if let Err(err) = send_process_signal(child_pid, SIGKILL)
         && err != Errno::ESRCH
     {
         logging::warn(format_args!(
@@ -1994,7 +1744,7 @@ fn cleanup_failed_supervision(child_pid: Pid, use_pgroup: bool) {
     loop {
         match waitpid_child(child_pid) {
             Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD) => break,
-            Ok(_) | Err(Errno::EINTR) => continue,
+            Ok(_) => continue,
             Err(err) => {
                 logging::warn(format_args!("reap child after supervision failure: {err}"));
                 break;
@@ -2009,7 +1759,7 @@ fn cleanup_failed_process_group(child_pgid: Pid) {
     loop {
         match waitpid_group_nohang(child_pgid) {
             Ok(WaitStatus::StillAlive) => {}
-            Ok(_) | Err(Errno::EINTR) => continue,
+            Ok(_) => continue,
             Err(Errno::ECHILD) => return,
             Err(err) => {
                 logging::warn(format_args!(
@@ -2022,7 +1772,7 @@ fn cleanup_failed_process_group(child_pgid: Pid) {
             // A live, waitable child proves this group is still ours. Merely
             // retaining the reaped main child's numeric PGID would not: it may
             // have been reused by an unrelated process after the group exited.
-            if let Err(err) = send_process_group_signal(child_pgid, SIGKILL as libc::c_int) {
+            if let Err(err) = send_process_group_signal(child_pgid, SIGKILL) {
                 logging::warn(format_args!(
                     "terminate child group after supervision failure: {err}"
                 ));
@@ -2045,71 +1795,64 @@ fn cleanup_failed_process_group(child_pgid: Pid) {
 }
 
 fn supervise_child(
-    cli: &Cli,
+    options: &SupervisionOptions,
     child_pid: Pid,
-    use_pgroup: bool,
     signal_fd: &mut SignalFd,
     report: &mut ShutdownReport,
     mut terminal_job: Option<&mut TerminalJob>,
 ) -> Result<(i32, Duration)> {
-    let mut shutdown = Shutdown::Running;
+    let use_pgroup = options.pgroup_kill;
+    let grace_ms = options.grace_ms;
     let (status, exited_at) = loop {
         if let Some(tty) = terminal_job.as_deref_mut() {
             tty.release_child_when_ready(signal_fd)?;
         }
         let terminal_job = terminal_job.as_deref();
-        let poll_timeout = match shutdown {
+        let poll_timeout = match report.shutdown {
             Shutdown::Timed(deadline) => deadline.poll_timeout(),
             _ => PollTimeout::BLOCK,
         };
-        let events = match signal_fd.poll(poll_timeout) {
-            Ok(events) => events,
-            Err(Errno::EINTR) => continue,
-            Err(err) => return Err(err).context("poll"),
-        };
-        if events.failed() {
-            bail!("signal fd poll failed with events {:?}", events);
-        }
+        signal_fd.poll(poll_timeout).context("poll")?;
         let mut job_status = None;
-        if events.readable() {
-            let mut budget = SIGNAL_BATCH_LIMIT;
-            while let Some(info) = read_forwardable_signal(signal_fd, &mut budget)? {
-                let sig = info.ssi_signo.cast_signed();
-                if sig == SIGCHLD as libc::c_int {
-                    if let Some(status) = handle_sigchld(cli, child_pid, report)? {
-                        job_status = Some(status);
-                    }
-                } else if sig == SIGTTIN as libc::c_int || sig == SIGTTOU as libc::c_int {
-                    logging::debug(format_args!("ignoring signal {}", sig));
-                } else {
-                    if sig == libc::SIGCONT {
-                        job_status = None;
-                    }
-                    let delivered_group =
-                        terminal_job.and_then(|tty| tty.signaled_foreground_group(&info));
-                    let stop = is_termination_signal(cli, sig);
-                    let log_stop = stop && report.record_first_stop();
-                    forward_to_main_child(use_pgroup, child_pid, sig, delivered_group, log_stop);
-                    if stop {
-                        shutdown = shutdown.on_termination_signal(cli.grace_ms);
-                    }
+        let mut budget = SIGNAL_BATCH_LIMIT;
+        while let Some(info) = next_batch_signal(options, signal_fd, &mut budget)? {
+            let sig = info.ssi_signo.cast_signed();
+            if sig == SIGCHLD {
+                job_status =
+                    handle_sigchld(child_pid, options.warn_on_reap, report)?.or(job_status);
+            } else if matches!(sig, SIGTTIN | SIGTTOU) {
+                logging::debug(format_args!("ignoring signal {}", sig));
+            } else {
+                if sig == libc::SIGCONT {
+                    job_status = None;
                 }
-                if report.main_exit.is_some() || shutdown.escalation_reason().is_some() {
-                    break;
-                }
+                let delivered_group =
+                    terminal_job.and_then(|tty| tty.signaled_foreground_group(&info));
+                let log_stop = options.is_termination_signal(sig) && report.record_stop(grace_ms);
+                forward_to_main_child(use_pgroup, child_pid, sig, delivered_group, log_stop);
             }
+            if report.main_exit.is_some() || report.shutdown.escalation_reason().is_some() {
+                break;
+            }
+        }
+        // A full batch or a stop can precede an already pending SIGCHLD.
+        // Reap before escalating so only live workers need group cleanup.
+        let escalation = report.shutdown.escalation_reason();
+        if report.main_exit.is_none() && (budget == 0 || escalation.is_some()) {
+            job_status = handle_sigchld(child_pid, options.warn_on_reap, report)?.or(job_status);
         }
         if let Some(exit) = report.main_exit {
             break exit;
         }
-        if let Some(reason) = shutdown.escalation_reason() {
-            logging::info(format_args!("{reason}; sending SIGKILL"));
-            report.sigkill_sent =
-                forward_to_main_child(use_pgroup, child_pid, SIGKILL as libc::c_int, None, false);
-            shutdown = Shutdown::KillSent;
+        if let Some(reason) = escalation {
+            report.sigkill = forward_to_main_child(use_pgroup, child_pid, SIGKILL, None, false);
+            report.shutdown = Shutdown::Escalated;
+            if report.sigkill.sent() {
+                logging::info(format_args!("{reason}; sending SIGKILL"));
+            }
         }
         if let Some(WaitStatus::Stopped(_, signal)) = job_status
-            && shutdown == Shutdown::Running
+            && report.shutdown == Shutdown::Running
             && let Some(tty) = terminal_job
             && tty.handle_child_stop(child_pid, signal)
         {
@@ -2122,14 +1865,12 @@ fn supervise_child(
                 cont.add_raw(libc::SIGCONT);
                 if owns_cont
                     && matches!(cont.wait_nohang(), Ok(Some(_)))
-                    && is_termination_signal(cli, libc::SIGCONT)
+                    && options.is_termination_signal(libc::SIGCONT)
+                    && report.record_stop(grace_ms)
                 {
-                    if report.record_first_stop() {
-                        logging::info(format_args!(
-                            "received SIGCONT; main PID {child_pid} already resumed"
-                        ));
-                    }
-                    shutdown = shutdown.on_termination_signal(cli.grace_ms);
+                    logging::info(format_args!(
+                        "received SIGCONT; main PID {child_pid} already resumed"
+                    ));
                 }
             } else if !owns_cont {
                 // Resume the job without consuming the caller's pending CONT.
@@ -2139,56 +1880,46 @@ fn supervise_child(
     };
     // SIGCHLD can be dequeued before a stop that was already pending when the
     // main child exited. Honor that stop before starting natural-exit cleanup.
-    if shutdown == Shutdown::Running
-        && let Some(sig) = take_pending_termination_signal(cli, signal_fd)?
+    if report.shutdown == Shutdown::Running
+        && let Some(info) = take_pending_termination_signal(options, signal_fd)?
     {
-        forward_during_cleanup(use_pgroup, child_pid, sig, report.record_first_stop());
-        shutdown = shutdown.on_termination_signal(cli.grace_ms);
+        let sig = info.ssi_signo.cast_signed();
+        forward_during_cleanup(use_pgroup, child_pid, sig, report.record_stop(grace_ms));
     }
-    let cleanup_ms = cli.grace_ms.unwrap_or(CLEANUP_TIMEOUT_MS);
-    let now = Instant::now();
-    let cleanup_deadline = match shutdown {
+    let cleanup_ms = grace_ms.unwrap_or(CLEANUP_TIMEOUT_MS);
+    let cleanup_deadline = match report.shutdown {
         Shutdown::Timed(deadline) => deadline,
-        Shutdown::SecondStop | Shutdown::KillSent => ShutdownDeadline::At(now),
+        Shutdown::SecondStop | Shutdown::Escalated => ShutdownDeadline::At(exited_at),
         // Exiting as PID 1 would kill adopted workers still draining in the namespace.
         Shutdown::External if use_pgroup || sys::current_process_id().as_raw() == 1 => {
             ShutdownDeadline::Never
         }
-        Shutdown::Running | Shutdown::External => ShutdownDeadline::after(now, cleanup_ms),
+        Shutdown::Running | Shutdown::External => ShutdownDeadline::after(exited_at, cleanup_ms),
     };
     // On natural exit the group still needs its first stop signal.
-    if use_pgroup
-        && shutdown == Shutdown::Running
-        && send_signal(true, child_pid, SIGTERM as libc::c_int)
-    {
+    if use_pgroup && report.shutdown == Shutdown::Running && send_signal(true, child_pid, SIGTERM) {
         logging::info(format_args!("sent SIGTERM to PGID {child_pid}"));
     }
     let done = wait_for_cleanup(
         child_pid,
-        use_pgroup,
-        cli,
+        options,
         signal_fd,
         cleanup_deadline,
-        cli.grace_ms.is_some(),
+        grace_ms.is_some(),
         report,
     )?;
     if use_pgroup && !done {
-        logging::info(format_args!("process group still alive; sending SIGKILL"));
-        report.sigkill_sent |= send_signal(true, child_pid, SIGKILL as libc::c_int);
+        let reap_deadline = ShutdownDeadline::after(Instant::now(), CLEANUP_TIMEOUT_MS);
+        // A direct kill of the main child does not cover the original group.
+        if !report.sigkill.group && send_signal(true, child_pid, SIGKILL) {
+            report.sigkill.group = true;
+            logging::info(format_args!("process group still alive; sending SIGKILL"));
+        }
         // Sending SIGKILL and observing the worker's exit are separate events.
         // Even with zero grace, give the kernel time to make children waitable.
-        let reap_deadline = ShutdownDeadline::after(Instant::now(), CLEANUP_TIMEOUT_MS);
-        if !wait_for_cleanup(
-            child_pid,
-            true,
-            cli,
-            signal_fd,
-            reap_deadline,
-            false,
-            report,
-        )? {
+        if !wait_for_cleanup(child_pid, options, signal_fd, reap_deadline, false, report)? {
             logging::warn(format_args!(
-                "process group still alive after SIGKILL wait of {CLEANUP_TIMEOUT_MS} ms"
+                "process group still alive after waiting {CLEANUP_TIMEOUT_MS} ms for cleanup"
             ));
         }
     }
@@ -2202,33 +1933,35 @@ fn forward_to_main_child(
     sig: libc::c_int,
     delivered_group: Option<Pid>,
     log_stop: bool,
-) -> bool {
+) -> SignalDelivery {
     if log_stop && let Some(group) = delivered_group {
         logging::info(format_args!(
             "terminal delivered {} to PGID {group}",
             display_signal(sig)
         ));
     }
-    let group_signaled = use_pgroup
-        && delivered_group != Some(child_pid)
-        && forward_signal(true, child_pid, sig, log_stop);
+    let mut sent = SignalDelivery {
+        group: use_pgroup
+            && delivered_group != Some(child_pid)
+            && forward_signal(true, child_pid, sig, log_stop),
+        direct: false,
+    };
     // A main command may have moved groups since launch. Send directly
     // only if neither the terminal nor our group signal already targeted it.
-    if group_signaled || delivered_group.is_some() {
+    if sent.group || delivered_group.is_some() {
         match process_group_of(child_pid) {
-            Ok(group)
-                if Some(group) == delivered_group || (group_signaled && group == child_pid) =>
-            {
-                return group_signaled;
+            Ok(group) if Some(group) == delivered_group || (sent.group && group == child_pid) => {
+                return sent;
             }
-            Err(Errno::ESRCH) => return group_signaled,
+            Err(Errno::ESRCH) => return sent,
             Err(err) => logging::warn(format_args!(
                 "query main child process group before direct forwarding: {err}"
             )),
             Ok(_) => {}
         }
     }
-    forward_signal(false, child_pid, sig, log_stop) || group_signaled
+    sent.direct = forward_signal(false, child_pid, sig, log_stop);
+    sent
 }
 
 fn forward_signal(group: bool, pid: Pid, sig: i32, log_stop: bool) -> bool {
@@ -2259,20 +1992,29 @@ fn forward_during_cleanup(group: bool, pid: Pid, sig: i32, log_stop: bool) {
     }
 }
 
-fn termination_signals(cli: &Cli) -> impl Iterator<Item = libc::c_int> {
-    [SIGTERM, SIGINT, SIGQUIT]
-        .into_iter()
-        .map(|sig| sig as libc::c_int)
-        .chain(cli.stop_signal.map(crate::StopSignal::number))
+fn next_batch_signal(
+    options: &SupervisionOptions,
+    signal_fd: &mut SignalFd,
+    budget: &mut usize,
+) -> Result<Option<libc::signalfd_siginfo>> {
+    // Linux delivers lower-numbered real-time signals first. Reserve the
+    // last slot so continuous traffic cannot starve a queued stop signal.
+    if *budget == 1
+        && let Some(info) = take_pending_termination_signal(options, signal_fd)?
+    {
+        *budget = 0;
+        return Ok(Some(info));
+    }
+    read_forwardable_signal(signal_fd, budget).context("read signalfd")
 }
 
-fn is_termination_signal(cli: &Cli, sig: libc::c_int) -> bool {
-    termination_signals(cli).any(|candidate| candidate == sig)
-}
-
-fn take_pending_termination_signal(cli: &Cli, signal_fd: &mut SignalFd) -> Result<Option<i32>> {
+fn take_pending_termination_signal(
+    options: &SupervisionOptions,
+    signal_fd: &mut SignalFd,
+) -> Result<Option<libc::signalfd_siginfo>> {
     let pending = SigSet::pending().context("query pending shutdown signals")?;
-    let mut candidates = termination_signals(cli)
+    let mut candidates = options
+        .termination_signals()
         .filter(|&sig| signal_fd.accepts(sig) && pending.contains_raw(sig))
         .peekable();
     if candidates.peek().is_none() {
@@ -2285,10 +2027,9 @@ fn take_pending_termination_signal(cli: &Cli, signal_fd: &mut SignalFd) -> Resul
     // Select just the stop signals so a queue of unrelated lower-numbered
     // signals cannot hide shutdown. Leave that queue for ordinary cleanup.
     let mut budget = SIGNAL_BATCH_LIMIT;
-    let info = signal_fd
+    signal_fd
         .with_filter(&filter, |fd| read_forwardable_signal(fd, &mut budget))
-        .context("read pending shutdown signal")?;
-    Ok(info.map(|info| info.ssi_signo.cast_signed()))
+        .context("read pending shutdown signal")
 }
 
 fn log_reaped_secondary(pid: Pid, warn_on_reap: bool) {
@@ -2300,8 +2041,8 @@ fn log_reaped_secondary(pid: Pid, warn_on_reap: bool) {
 }
 
 fn handle_sigchld(
-    cli: &Cli,
     child_pid: Pid,
+    warn_on_reap: bool,
     report: &mut ShutdownReport,
 ) -> Result<Option<WaitStatus>> {
     let mut job_status = None;
@@ -2309,24 +2050,26 @@ fn handle_sigchld(
         match waitpid_any_nohang() {
             Ok(WaitStatus::StillAlive) => break,
             Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => {
-                report.main_exited(pid, code, None)
+                report.main_exited(pid, code, None);
+                break;
             }
             Ok(WaitStatus::Signaled(pid, sig)) if pid == child_pid => {
                 report.main_exited(pid, 128 + sig, Some(sig));
+                break;
             }
             Ok(status) => {
                 if matches!(status, WaitStatus::Stopped(pid, _) | WaitStatus::Continued(pid) if pid == child_pid)
                 {
                     job_status = Some(status);
                 }
-                record_wait_status(status, cli.warn_on_reap, report);
+                record_wait_status(status, warn_on_reap, report);
             }
-            Err(Errno::ECHILD) if report.main_exit.is_some() => break,
-            Err(Errno::ECHILD) => {
-                bail!("main child is no longer waitable before its exit status was observed")
+            Err(err @ Errno::ECHILD) => {
+                return Err(err).context(
+                    "main child is no longer waitable before its exit status was observed",
+                );
             }
-            Err(Errno::EINTR) => continue,
-            Err(e) => bail!("waitpid: {e}"),
+            Err(err) => return Err(err).context("waitpid"),
         }
     }
     Ok(job_status)
@@ -2345,37 +2088,26 @@ fn record_wait_status(status: WaitStatus, warn_on_reap: bool, report: &mut Shutd
     }
 }
 
-fn compute_exit_code(code: i32, remap_exit: &[u8]) -> i32 {
-    if u8::try_from(code).is_ok_and(|candidate| remap_exit.contains(&candidate)) {
-        0
-    } else {
-        code
-    }
-}
-
 fn wait_for_cleanup(
     child_pid: Pid,
-    use_pgroup: bool,
-    cli: &Cli,
+    options: &SupervisionOptions,
     signal_fd: &mut SignalFd,
     deadline: ShutdownDeadline,
     interruptible: bool,
     report: &mut ShutdownReport,
 ) -> Result<bool> {
+    let use_pgroup = options.pgroup_kill;
     loop {
         let mut interrupted = false;
         // Bound each batch so a continuous stream cannot postpone cleanup.
         let mut budget = SIGNAL_BATCH_LIMIT;
-        while let Some(info) = read_forwardable_signal(signal_fd, &mut budget)? {
+        while let Some(info) = next_batch_signal(options, signal_fd, &mut budget)? {
             let sig = info.ssi_signo.cast_signed();
-            if sig == SIGCHLD as libc::c_int
-                || sig == SIGTTIN as libc::c_int
-                || sig == SIGTTOU as libc::c_int
-            {
+            if matches!(sig, SIGCHLD | SIGTTIN | SIGTTOU) {
                 continue;
             }
-            let stop = is_termination_signal(cli, sig);
-            let first_stop = stop && report.record_first_stop();
+            let stop = options.is_termination_signal(sig);
+            let first_stop = stop && report.record_stop(options.grace_ms);
             forward_during_cleanup(use_pgroup, child_pid, sig, first_stop);
             // Natural exit already signals the group. Without -g, the first
             // stop must still give adopted workers the remaining grace time.
@@ -2384,7 +2116,7 @@ fn wait_for_cleanup(
                 break;
             }
         }
-        let children_gone = reap_available_children(cli.warn_on_reap, report)?;
+        let children_gone = reap_available_children(options.warn_on_reap, report)?;
         let done = if use_pgroup {
             !process_group_exists(child_pid)
                 .with_context(|| format!("query process group {child_pid}"))?
@@ -2404,15 +2136,9 @@ fn wait_for_cleanup(
         } else {
             remaining
         };
-        let poll_timeout = PollTimeout::from_duration(wait);
-        let events = match signal_fd.poll(poll_timeout) {
-            Ok(events) => events,
-            Err(Errno::EINTR) => continue,
-            Err(err) => return Err(err).context("poll during child cleanup"),
-        };
-        if events.failed() {
-            bail!("signal fd poll failed during child cleanup");
-        }
+        signal_fd
+            .poll(PollTimeout::from_duration(wait))
+            .context("poll during child cleanup")?;
     }
 }
 
@@ -2422,8 +2148,7 @@ fn reap_available_children(warn_on_reap: bool, report: &mut ShutdownReport) -> R
             Ok(WaitStatus::StillAlive) => return Ok(false),
             Ok(status) => record_wait_status(status, warn_on_reap, report),
             Err(Errno::ECHILD) => return Ok(true),
-            Err(Errno::EINTR) => continue,
-            Err(e) => bail!("waitpid: {e}"),
+            Err(err) => return Err(err).context("waitpid"),
         }
     }
 }
@@ -2432,23 +2157,43 @@ fn reap_available_children(warn_on_reap: bool, report: &mut ShutdownReport) -> R
 mod tests {
     use super::*;
     use crate::platform::{test_dir, unique_test_name};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_executable(path: &Path, content: impl AsRef<[u8]>) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn detect_exec_interpreter(bytes: impl AsRef<[u8]>) -> Option<ExecInterpreter> {
+        let root = test_dir("interpreter");
+        let path = root.join("program");
+        write_executable(&path, bytes);
+        let pinned = PinnedPath::open(&path, PathRuleKind::Any).unwrap();
+        detect_pinned_exec_interpreter(&pinned).unwrap()
+    }
+
+    fn includes_path(allowed: &PinnedPaths, path: &Path) -> bool {
+        allowed.contains_key(path.canonicalize().unwrap().as_os_str().as_bytes())
+    }
+
+    fn context_at(dir: &Path) -> ExecContext {
+        ExecContext {
+            cwd: Some(dir.to_owned()),
+            ..ExecContext::from_env([])
+        }
+    }
 
     #[test]
     fn signal_lookup_accepts_variants_with_or_without_prefix() {
         use crate::signals::ParentDeathSignal;
 
         for (name, number) in [
-            ("TERM", Signal::SIGTERM),
-            ("SIGTERM", Signal::SIGTERM),
-            ("TSTP", Signal::SIGTSTP),
+            ("TERM", libc::SIGTERM),
+            ("SIGTERM", libc::SIGTERM),
+            ("TSTP", libc::SIGTSTP),
         ] {
-            assert_eq!(ParentDeathSignal::parse(name).unwrap().number, number);
+            assert_eq!(name.parse::<ParentDeathSignal>().unwrap().number, number);
         }
-    }
-
-    #[test]
-    fn signal_lookup_rejects_unknown_signal() {
-        assert!(crate::signals::ParentDeathSignal::parse("NOPE").is_err());
     }
 
     #[test]
@@ -2461,8 +2206,8 @@ mod tests {
     fn sigchld_without_waitable_main_child_errors() {
         let _lock = CHILD_TEST_LOCK.lock().unwrap();
         let err = handle_sigchld(
-            &Cli::default(),
             Pid::from_raw(i32::MAX),
+            false,
             &mut ShutdownReport::default(),
         )
         .expect_err("missing main child status must be explicit");
@@ -2470,6 +2215,11 @@ mod tests {
         assert!(
             format!("{err:#}").contains("main child is no longer waitable"),
             "unexpected error: {err:#}"
+        );
+        let cause = std::error::Error::source(&err).expect("waitpid error");
+        assert_eq!(
+            cause.to_string(),
+            io::Error::from_raw_os_error(libc::ECHILD).to_string()
         );
     }
 
@@ -2499,109 +2249,6 @@ mod tests {
     }
 
     #[test]
-    fn build_landlock_config_rejects_manual_zero_tcp_ports() {
-        for cli in [
-            Cli {
-                bind_tcp_allow: vec![80, 0],
-                ..Cli::default()
-            },
-            Cli {
-                connect_tcp_allow: vec![443, 0],
-                ..Cli::default()
-            },
-        ] {
-            let Err(err) = build_landlock_config(&cli) else {
-                panic!("zero TCP port must fail");
-            };
-            assert_eq!(err.exit_code(), 2);
-            let message = format!("{err:#}");
-
-            assert!(
-                message.contains("expected 1-65535"),
-                "unexpected zero-port error: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn build_landlock_config_rejects_paths_with_surrounding_whitespace() {
-        let cases = [
-            (
-                Cli {
-                    write_allow: vec![" /tmp".into()],
-                    ..Cli::default()
-                },
-                "--write-allow DIR cannot have surrounding whitespace",
-            ),
-            (
-                Cli {
-                    exec_allow: vec!["/bin/sh ".into()],
-                    ..Cli::default()
-                },
-                "--exec-allow PATH cannot have surrounding whitespace",
-            ),
-            (
-                Cli {
-                    device_ioctl_allow: vec![" /dev/null ".into()],
-                    ..Cli::default()
-                },
-                "--device-ioctl-allow PATH cannot have surrounding whitespace",
-            ),
-        ];
-
-        for (cli, expected) in cases {
-            let Err(err) = build_landlock_config(&cli) else {
-                panic!("path with surrounding whitespace must fail");
-            };
-            let message = format!("{err:#}");
-
-            assert!(
-                message.contains(expected),
-                "unexpected path whitespace error: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn build_landlock_config_rejects_relative_allow_paths() {
-        let cases = [
-            (
-                Cli {
-                    write_allow: vec!["logs".into()],
-                    ..Cli::default()
-                },
-                "--write-allow DIR must be absolute",
-            ),
-            (
-                Cli {
-                    exec_allow: vec!["./service".into()],
-                    ..Cli::default()
-                },
-                "--exec-allow PATH must be absolute when it contains '/'",
-            ),
-            (
-                Cli {
-                    device_ioctl_allow: vec!["dev/null".into()],
-                    ..Cli::default()
-                },
-                "--device-ioctl-allow PATH must be absolute",
-            ),
-        ];
-
-        for (cli, expected) in cases {
-            let Err(err) = build_landlock_config(&cli) else {
-                panic!("relative landlock allow path must fail");
-            };
-            let message = format!("{err:#}");
-
-            assert!(
-                message.contains(expected),
-                "unexpected relative allow path error: {message}"
-            );
-        }
-    }
-
-    #[test]
     fn exec_allow_symlink_stores_only_canonical_target() {
         use std::os::unix::fs::symlink;
 
@@ -2618,66 +2265,21 @@ mod tests {
         let config = build_landlock_config(&cli)
             .expect("build config")
             .expect("exec allow config");
-        let allowed = config
-            .exec_allow_paths
-            .iter()
-            .map(|path| path.path().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-
+        assert_eq!(config.exec_allow_paths.len(), 1);
         assert_eq!(
-            allowed,
-            vec![target.canonicalize().unwrap().display().to_string()]
-        );
-    }
-
-    #[test]
-    fn landlock_explain_preserves_non_utf8_canonical_paths() {
-        use std::os::unix::fs::symlink;
-
-        let root = test_dir("landlock-explain-nonutf8");
-        let target = root.join(OsString::from_vec(vec![b't', b'a', 0xff]));
-        let link = root.join("link");
-        std::fs::create_dir_all(&target).expect("create non-UTF-8 target");
-        symlink(&target, &link).expect("create symlink");
-
-        let paths = vec![link.to_str().expect("link path is UTF-8").to_owned()];
-        let cli = Cli {
-            write_allow: paths.clone(),
-            exec_allow: paths.clone(),
-            device_ioctl_allow: paths,
-            ..Cli::default()
-        };
-        let (_, explain) = explain_config(&cli).expect("explain landlock config");
-
-        assert_eq!(explain.exec_allow_paths, explain.writable_dirs);
-        assert_eq!(explain.device_ioctl_allow_paths, explain.writable_dirs);
-        assert_eq!(explain.writable_dirs.len(), 1);
-        assert!(
-            explain.writable_dirs[0].contains(r"\xff"),
-            "non-UTF-8 byte should be preserved as an escape: {:?}",
-            explain.writable_dirs
-        );
-        assert!(
-            !explain.writable_dirs[0].contains('\u{fffd}'),
-            "explain output must not use lossy replacement characters: {:?}",
-            explain.writable_dirs
+            config.exec_allow_paths[0].path(),
+            target.canonicalize().unwrap()
         );
     }
 
     #[test]
     fn exec_allow_non_executable_file_skips_interpreter_probe() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("exec-allow-nonexec");
         let path = root.join("not-executable");
         let mut bytes = minimal_elf64();
         bytes[54..56].copy_from_slice(&1u16.to_le_bytes());
         std::fs::write(&path, bytes).expect("write invalid non-exec elf");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat invalid non-exec elf")
-            .permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&path, perms).expect("chmod invalid non-exec elf");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let cli = Cli {
             exec_allow: vec![path.to_string_lossy().into_owned()],
@@ -2706,21 +2308,15 @@ mod tests {
 
     #[test]
     fn main_exec_auto_allow_skips_non_executable_program_paths() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-nonexec");
         let directory = root.join("directory");
         let file = root.join("file");
         let fifo = root.join("fifo");
         std::fs::create_dir_all(&directory).expect("create main command directory");
         std::fs::write(&file, b"not executable\n").expect("write non-executable main file");
-        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o700) }, 0);
-        let mut perms = std::fs::metadata(&file)
-            .expect("stat non-executable main file")
-            .permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&file, perms).expect("chmod non-executable main file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         for path in [&directory, &file, &fifo] {
             let mut unique = PinnedPaths::new();
@@ -2746,191 +2342,88 @@ mod tests {
         let config = build_landlock_config(&cli)
             .expect("explicit directory exec allow should build")
             .expect("exec allow config");
-        let allowed = config
-            .exec_allow_paths
-            .iter()
-            .map(|path| path.path().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-
+        assert_eq!(config.exec_allow_paths.len(), 1);
         assert_eq!(
-            allowed,
-            vec![root.canonicalize().unwrap().display().to_string()]
-        );
-    }
-
-    #[test]
-    fn landlock_config_reuses_resolved_command_for_auto_exec_allow() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("resolved-exec");
-        let program = root.join("program");
-        let helper = root.join("helper");
-        for path in [&program, &helper] {
-            std::fs::write(path, b"#!/bin/sh\n").expect("write executable fixture");
-            let mut perms = std::fs::metadata(path)
-                .expect("stat executable fixture")
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).expect("chmod executable fixture");
-        }
-
-        let cli = Cli {
-            cmd: vec!["${BROKEN".into()],
-            expand_env: true,
-            exec_allow: vec![helper.to_string_lossy().into_owned()],
-            ..Cli::default()
-        };
-        let effective_cmd = vec![program.to_string_lossy().into_owned()];
-
-        let config = build_landlock_config_for_args(&cli, &effective_cmd)
-            .expect("config builder must not re-expand the original command")
-            .expect("exec restriction config");
-        let allowed = config
-            .exec_allow_paths
-            .iter()
-            .map(|path| path.path().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-
-        assert!(
-            allowed.contains(&program.canonicalize().unwrap().display().to_string()),
-            "resolved main command should be auto-allowed: {allowed:?}"
-        );
-        assert!(
-            allowed.contains(&helper.canonicalize().unwrap().display().to_string()),
-            "explicit helper should still be allowed: {allowed:?}"
+            config.exec_allow_paths[0].path(),
+            root.canonicalize().unwrap()
         );
     }
 
     #[test]
     fn main_exec_auto_allow_skips_missing_env_shebang_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let missing = unique_test_name("missing-interpreter");
         let root = test_dir("main-exec-missing-env");
         let script = root.join("script");
-        std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
-            .expect("write env shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat env shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod env shebang script");
+        write_executable(&script, format!("#!/usr/bin/env {missing}\n"));
 
-        let mut unique = PinnedPaths::new();
+        let mut allowed = PinnedPaths::new();
         ExecContext::from_env([])
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("missing shebang command should be left to child execution");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            allowed.contains(&script.canonicalize().unwrap().display().to_string()),
+            includes_path(&allowed, &script),
             "script itself must still be auto-allowed: {allowed:?}"
         );
         assert!(
-            allowed.iter().all(|path| !path.contains(&missing)),
+            allowed
+                .values()
+                .all(|path| !path.path().ends_with(&missing)),
             "missing env shebang command must not be resolved from an unrelated path: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_skips_invalid_utf8_env_shebang_argument() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-invalid-env");
         let script = root.join("script");
-        std::fs::write(&script, b"#!/usr/bin/env python\xff\n")
-            .expect("write invalid env shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat invalid env shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod invalid env shebang script");
+        write_executable(&script, b"#!/usr/bin/env python\xff\n");
 
-        let mut unique = PinnedPaths::new();
+        let mut allowed = PinnedPaths::new();
         ExecContext::from_env([])
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("invalid env shebang argument should be left to child execution");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            allowed.contains(&script.canonicalize().unwrap().display().to_string()),
+            includes_path(&allowed, &script),
             "script itself must still be auto-allowed: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_shebang_path_assignment() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-env-path");
         let parent_path_dir = root.join("parent-path");
         let shebang_path_dir = root.join("shebang-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         std::fs::create_dir_all(&shebang_path_dir).expect("create shebang PATH dir");
         let parent_tool = parent_path_dir.join("python3");
-        std::fs::write(&parent_tool, b"parent python\n").expect("write parent python");
-        let mut perms = std::fs::metadata(&parent_tool)
-            .expect("stat parent python")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&parent_tool, perms).expect("chmod parent python");
+        write_executable(&parent_tool, b"parent python\n");
 
         let script = root.join("script");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/usr/bin/env -S -i PATH={} python3\n",
-                shebang_path_dir.display()
-            ),
-        )
-        .expect("write env PATH shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat env PATH shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod env PATH shebang script");
+        write_executable(&script, "#!/usr/bin/env -S -i PATH=shebang-path python3\n");
 
-        let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
-        let mut unique = PinnedPaths::new();
+        let mut context =
+            ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
+        context.cwd = Some(root.to_path_buf());
+        let mut allowed = PinnedPaths::new();
         context
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("missing shebang PATH command should not fall back to parent PATH");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            !allowed.contains(&parent_tool.canonicalize().unwrap().display().to_string()),
+            !includes_path(&allowed, &parent_tool),
             "shebang PATH must not fall back to parent PATH: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_unset_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-env-unset-path");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join("python3");
-        std::fs::write(&parent_tool, b"parent python\n").expect("write parent python");
-        let mut perms = std::fs::metadata(&parent_tool)
-            .expect("stat parent python")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&parent_tool, perms).expect("chmod parent python");
-        let parent_tool = parent_tool
-            .canonicalize()
-            .expect("canonicalize parent python")
-            .display()
-            .to_string();
+        write_executable(&parent_tool, b"parent python\n");
 
         let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         for (idx, shebang) in [
@@ -2943,24 +2436,15 @@ mod tests {
         .enumerate()
         {
             let script = root.join(format!("script-{idx}"));
-            std::fs::write(&script, shebang).expect("write env unset PATH shebang script");
-            let mut perms = std::fs::metadata(&script)
-                .expect("stat env unset PATH shebang script")
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).expect("chmod env unset PATH shebang script");
+            write_executable(&script, shebang);
 
-            let mut unique = PinnedPaths::new();
+            let mut allowed = PinnedPaths::new();
             context
-                .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+                .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
                 .expect("unset PATH shebang should not use parent PATH");
-            let allowed = unique
-                .keys()
-                .map(|path| String::from_utf8_lossy(path).into_owned())
-                .collect::<Vec<_>>();
 
             assert!(
-                !allowed.contains(&parent_tool),
+                !includes_path(&allowed, &parent_tool),
                 "env -u PATH must not fall back to parent PATH: {allowed:?}"
             );
         }
@@ -2968,54 +2452,30 @@ mod tests {
 
     #[test]
     fn main_exec_auto_allow_respects_env_ignore_before_split() {
-        use std::os::unix::fs::PermissionsExt;
-
         let command = unique_test_name("parent-only-tool");
         let root = test_dir("main-exec-env-ignore-split");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join(&command);
-        std::fs::write(&parent_tool, b"parent-only tool\n").expect("write parent-only tool");
-        let mut perms = std::fs::metadata(&parent_tool)
-            .expect("stat parent-only tool")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&parent_tool, perms).expect("chmod parent-only tool");
-        let parent_tool = parent_tool
-            .canonicalize()
-            .expect("canonicalize parent-only tool")
-            .display()
-            .to_string();
+        write_executable(&parent_tool, b"parent-only tool\n");
 
         let script = root.join("script");
-        std::fs::write(&script, format!("#!/usr/bin/env -iS {command}\n"))
-            .expect("write env -iS shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat env -iS shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod env -iS shebang script");
+        write_executable(&script, format!("#!/usr/bin/env -iS {command}\n"));
 
         let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
-        let mut unique = PinnedPaths::new();
+        let mut allowed = PinnedPaths::new();
         context
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("env -iS shebang should not use parent PATH");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            !allowed.contains(&parent_tool),
+            !includes_path(&allowed, &parent_tool),
             "env -i before -S must not fall back to parent PATH: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_respects_env_chdir_for_relative_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-env-chdir");
         let app_dir = root.join("app");
         let app_bin = app_dir.join("bin");
@@ -3025,95 +2485,51 @@ mod tests {
         let expected_tool = app_bin.join("tool");
         let wrong_tool = other_bin.join("tool");
         for tool in [&expected_tool, &wrong_tool] {
-            std::fs::write(tool, b"fake tool\n").expect("write chdir candidate");
-            let mut perms = std::fs::metadata(tool)
-                .expect("stat chdir candidate")
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(tool, perms).expect("chmod chdir candidate");
+            write_executable(tool, b"fake tool\n");
         }
         let script = root.join("script");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/usr/bin/env -S --chdir {} PATH=bin tool\n",
-                app_dir.display()
-            ),
-        )
-        .expect("write chdir shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat chdir shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod chdir shebang script");
+        write_executable(&script, "#!/usr/bin/env -S --chdir app PATH=bin tool\n");
 
-        let mut unique = PinnedPaths::new();
-        ExecContext::from_env([])
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+        let mut allowed = PinnedPaths::new();
+        context_at(&root)
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("relative shebang PATH should resolve after env --chdir");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            allowed.contains(&expected_tool.canonicalize().unwrap().display().to_string()),
+            includes_path(&allowed, &expected_tool),
             "expected env --chdir target to be allowed: {allowed:?}"
         );
         assert!(
-            !allowed.contains(&wrong_tool.canonicalize().unwrap().display().to_string()),
+            !includes_path(&allowed, &wrong_tool),
             "relative shebang PATH must be resolved after chdir: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_skips_directory_shebang_interpreter() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-dir-shebang");
         let interpreter_dir = root.join("interpreter-dir");
         std::fs::create_dir_all(&interpreter_dir).expect("create interpreter directory");
         let script = root.join("script");
-        std::fs::write(
-            &script,
-            format!("#!{}\necho should-not-run\n", interpreter_dir.display()),
-        )
-        .expect("write directory shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat directory shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod directory shebang script");
+        write_executable(&script, "#!./interpreter-dir\necho should-not-run\n");
 
-        let mut unique = PinnedPaths::new();
-        ExecContext::from_env([])
-            .insert_exec_path(&mut unique, ExecAllowMode::Auto, &script.to_string_lossy())
+        let mut allowed = PinnedPaths::new();
+        context_at(&root)
+            .insert_exec_path(&mut allowed, ExecAllowMode::Auto, &script.to_string_lossy())
             .expect("directory shebang interpreter should be left to child execution");
-        let allowed = unique
-            .keys()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect::<Vec<_>>();
 
         assert!(
-            allowed.contains(&script.canonicalize().unwrap().display().to_string()),
+            includes_path(&allowed, &script),
             "script itself must still be auto-allowed: {allowed:?}"
         );
         assert!(
-            !allowed.contains(
-                &interpreter_dir
-                    .canonicalize()
-                    .unwrap()
-                    .display()
-                    .to_string()
-            ),
+            !includes_path(&allowed, &interpreter_dir),
             "directory shebang interpreter must not broaden exec allowlist: {allowed:?}"
         );
     }
 
     #[test]
     fn main_exec_auto_allow_prefers_executable_path_candidate() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("main-exec-path");
         let first_dir = root.join("first");
         let second_dir = root.join("second");
@@ -3122,17 +2538,8 @@ mod tests {
         let first_tool = first_dir.join("tool");
         let second_tool = second_dir.join("tool");
         std::fs::write(&first_tool, b"not executable\n").expect("write first tool");
-        std::fs::write(&second_tool, b"executable\n").expect("write second tool");
-        let mut perms = std::fs::metadata(&first_tool)
-            .expect("stat first tool")
-            .permissions();
-        perms.set_mode(0o644);
-        std::fs::set_permissions(&first_tool, perms).expect("chmod first tool");
-        let mut perms = std::fs::metadata(&second_tool)
-            .expect("stat second tool")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&second_tool, perms).expect("chmod second tool");
+        std::fs::set_permissions(&first_tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_executable(&second_tool, b"executable\n");
         let path = std::env::join_paths([&first_dir, &second_dir]).expect("join PATH");
 
         let context = ExecContext::from_env([("PATH".into(), path)]);
@@ -3141,8 +2548,8 @@ mod tests {
             .insert_exec_path(&mut allowed, ExecAllowMode::Auto, "tool")
             .expect("resolve main exec candidate");
 
-        assert!(!allowed.contains_key(first_tool.canonicalize().unwrap().as_os_str().as_bytes()));
-        assert!(allowed.contains_key(second_tool.canonicalize().unwrap().as_os_str().as_bytes()));
+        assert!(!includes_path(&allowed, &first_tool));
+        assert!(includes_path(&allowed, &second_tool));
     }
 
     #[test]
@@ -3151,8 +2558,11 @@ mod tests {
         let command = env_shebang_command("-S PATH=/first PATH=/last tool", &context, None)
             .unwrap()
             .unwrap();
-        assert_eq!(command.context.search_path(OsString::new), "/last");
-        assert_eq!(context.search_path(OsString::new), "/parent");
+        assert_eq!(
+            command.context.search_path(OsString::new),
+            OsStr::new("/last")
+        );
+        assert_eq!(context.search_path(OsString::new), OsStr::new("/parent"));
     }
 
     #[test]
@@ -3269,18 +2679,10 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_rejects_missing_env_shebang_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let missing = unique_test_name("missing-interpreter");
         let root = test_dir("explicit-exec-missing-env");
         let script = root.join("script");
-        std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
-            .expect("write explicit env shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat explicit env shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod explicit env shebang script");
+        write_executable(&script, format!("#!/usr/bin/env {missing}\n"));
 
         let mut unique = PinnedPaths::new();
         let err = ExecContext::from_env([])
@@ -3299,18 +2701,9 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_rejects_invalid_utf8_env_shebang_argument() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("explicit-exec-invalid-env");
         let script = root.join("script");
-        std::fs::write(&script, b"#!/usr/bin/env python\xff\n")
-            .expect("write explicit invalid env shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat explicit invalid env shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms)
-            .expect("chmod explicit invalid env shebang script");
+        write_executable(&script, b"#!/usr/bin/env python\xff\n");
 
         let mut unique = PinnedPaths::new();
         let err = ExecContext::from_env([])
@@ -3329,19 +2722,10 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_missing_env_shebang_command_escapes_control_bytes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let missing = unique_test_name("missing-\u{1b}[31m");
         let root = test_dir("explicit-exec-missing-env-escape");
         let script = root.join("script");
-        std::fs::write(&script, format!("#!/usr/bin/env {missing}\n"))
-            .expect("write explicit env shebang escaping script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat explicit env shebang escaping script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms)
-            .expect("chmod explicit env shebang escaping script");
+        write_executable(&script, format!("#!/usr/bin/env {missing}\n"));
 
         let mut unique = PinnedPaths::new();
         let err = ExecContext::from_env([])
@@ -3365,28 +2749,14 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_rejects_missing_env_path_assignment_command() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("explicit-exec-env-path");
         let shebang_path_dir = root.join("shebang-path");
         std::fs::create_dir_all(&shebang_path_dir).expect("create explicit shebang PATH dir");
         let script = root.join("script");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/usr/bin/env -S -i PATH={} python3\n",
-                shebang_path_dir.display()
-            ),
-        )
-        .expect("write explicit env PATH shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat explicit env PATH shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod explicit env PATH shebang script");
+        write_executable(&script, "#!/usr/bin/env -S -i PATH=shebang-path python3\n");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::from_env([])
+        let err = context_at(&root)
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3402,28 +2772,15 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_respects_env_ignore_before_split() {
-        use std::os::unix::fs::PermissionsExt;
-
         let command = unique_test_name("parent-only-tool");
         let root = test_dir("explicit-exec-env-ignore-split");
         let parent_path_dir = root.join("parent-path");
         std::fs::create_dir_all(&parent_path_dir).expect("create parent PATH dir");
         let parent_tool = parent_path_dir.join(&command);
-        std::fs::write(&parent_tool, b"parent-only tool\n").expect("write parent-only tool");
-        let mut perms = std::fs::metadata(&parent_tool)
-            .expect("stat parent-only tool")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&parent_tool, perms).expect("chmod parent-only tool");
+        write_executable(&parent_tool, b"parent-only tool\n");
 
         let script = root.join("script");
-        std::fs::write(&script, format!("#!/usr/bin/env -iS {command}\n"))
-            .expect("write env -iS shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat env -iS shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod env -iS shebang script");
+        write_executable(&script, format!("#!/usr/bin/env -iS {command}\n"));
 
         let context = ExecContext::from_env([("PATH".into(), parent_path_dir.into_os_string())]);
         let mut unique = PinnedPaths::new();
@@ -3443,25 +2800,14 @@ mod tests {
 
     #[test]
     fn explicit_exec_allow_rejects_directory_shebang_interpreter() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("explicit-dir-shebang");
         let interpreter_dir = root.join("interpreter-dir");
         std::fs::create_dir_all(&interpreter_dir).expect("create interpreter directory");
         let script = root.join("script");
-        std::fs::write(
-            &script,
-            format!("#!{}\necho should-not-run\n", interpreter_dir.display()),
-        )
-        .expect("write directory shebang script");
-        let mut perms = std::fs::metadata(&script)
-            .expect("stat directory shebang script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod directory shebang script");
+        write_executable(&script, "#!./interpreter-dir\necho should-not-run\n");
 
         let mut unique = PinnedPaths::new();
-        let err = ExecContext::from_env([])
+        let err = context_at(&root)
             .insert_exec_path(
                 &mut unique,
                 ExecAllowMode::Strict,
@@ -3477,9 +2823,17 @@ mod tests {
     }
 
     #[test]
-    fn compute_exit_code_remaps_expected_values() {
-        assert_eq!(compute_exit_code(3, &[3]), 0);
-        assert_eq!(compute_exit_code(5, &[3]), 5);
+    fn shutdown_grace_starts_at_the_first_recorded_stop() {
+        let mut report = ShutdownReport::default();
+        assert!(report.record_stop(Some(200)));
+        let started = report.first_stop.unwrap();
+        let Shutdown::Timed(deadline) = report.shutdown else {
+            panic!("expected a timed shutdown");
+        };
+        assert_eq!(deadline.remaining(started), Duration::from_millis(200));
+        assert!(!report.record_stop(Some(200)));
+        assert_eq!(report.first_stop, Some(started));
+        assert!(report.shutdown == Shutdown::SecondStop);
     }
 
     #[test]
@@ -3504,7 +2858,7 @@ mod tests {
     fn benchmark_elf_parser_rejects_an_interpreter_without_a_load_segment() {
         let mut bytes = minimal_elf64_with_interpreter(256, b"/lib/ld.so");
         bytes[64..68].fill(0);
-        assert!(crate::bench_support::parse_elf_interpreter(&bytes).is_err());
+        assert!(bench_support::parse_elf_interpreter(&bytes).is_err());
     }
 
     #[cfg(target_endian = "little")]
@@ -3513,7 +2867,9 @@ mod tests {
         let interpreter = b"/lib/ld.so";
         let original = minimal_elf64_with_interpreter(256, interpreter);
         assert_eq!(
-            bench_parse_elf_interpreter(&original).unwrap().as_deref(),
+            bench_support::parse_elf_interpreter(&original)
+                .unwrap()
+                .as_deref(),
             Some("/lib/ld.so")
         );
         let interp_ph = 64 + 56;
@@ -3529,7 +2885,7 @@ mod tests {
             let mut bytes = original.clone();
             bytes[offset..offset + replacement.len()].copy_from_slice(replacement);
             assert!(
-                bench_parse_elf_interpreter(&bytes).is_err(),
+                bench_support::parse_elf_interpreter(&bytes).is_err(),
                 "field at {offset}"
             );
         }
@@ -3537,20 +2893,10 @@ mod tests {
 
     #[test]
     fn detect_exec_interpreters_reads_elf_interpreter_segment_directly() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-interpreter");
-        let path = root.join("program");
         let interpreter = "/lib64/ld-linux-x86-64.so.2";
         let bytes = minimal_elf64_with_interpreter(8192, interpreter.as_bytes());
-        std::fs::write(&path, bytes).expect("write ELF interpreter fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat ELF interpreter fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod ELF interpreter fixture");
 
-        let detected = detect_exec_interpreter(&path).expect("detect ELF interpreter directly");
+        let detected = detect_exec_interpreter(bytes);
 
         assert_eq!(
             detected,
@@ -3561,21 +2907,10 @@ mod tests {
     #[test]
     fn detect_exec_interpreters_preserves_non_utf8_elf_interpreter_path() {
         use std::os::unix::ffi::OsStringExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("non-utf8-elf-interpreter");
-        let path = root.join("program");
         let interpreter = b"/tmp/tino-ld-\xff";
         let bytes = minimal_elf64_with_interpreter(8192, interpreter);
-        std::fs::write(&path, bytes).expect("write non-UTF-8 ELF interpreter fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat non-UTF-8 ELF interpreter fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod non-UTF-8 ELF interpreter fixture");
 
-        let detected =
-            detect_exec_interpreter(&path).expect("detect non-UTF-8 ELF interpreter directly");
+        let detected = detect_exec_interpreter(bytes);
 
         assert_eq!(
             detected,
@@ -3587,41 +2922,20 @@ mod tests {
 
     #[test]
     fn detect_exec_interpreters_rejects_unterminated_elf_interpreter_path() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("unterminated-elf-interpreter");
-        let path = root.join("program");
         let interpreter = b"/lib64/ld-linux-x86-64.so.2";
         let mut bytes = minimal_elf64_with_interpreter(8192, interpreter);
         let interp_ph = 64 + 56;
         bytes[interp_ph + 32..interp_ph + 40]
             .copy_from_slice(&(interpreter.len() as u64).to_le_bytes());
-        std::fs::write(&path, bytes).expect("write unterminated ELF interpreter fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat unterminated ELF interpreter fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod unterminated ELF interpreter fixture");
 
-        let interpreter = detect_exec_interpreter(&path).expect("detect unterminated ELF fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_malformed_elf() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("malformed-elf-fallback");
-        let path = root.join("program");
-        std::fs::write(&path, b"\x7FELFnot really elf\n").expect("write malformed ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat malformed ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod malformed ELF fixture");
-
-        let interpreter = detect_exec_interpreter(&path).expect("detect malformed ELF fallback");
+        let interpreter = detect_exec_interpreter(b"\x7FELFnot really elf\n");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
@@ -3638,17 +2952,14 @@ mod tests {
         bytes[ph + 16..ph + 24].copy_from_slice(&0x50_0000u64.to_le_bytes());
         bytes[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes());
         bytes[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
-        let path = std::env::temp_dir().join(format!("tino-load-past-eof-{}", std::process::id()));
         for filesz in [0u64, 1, 4096] {
             bytes[ph + 32..ph + 40].copy_from_slice(&filesz.to_le_bytes());
-            std::fs::write(&path, &bytes).expect("write ELF fixture");
             assert_eq!(
-                detect_exec_interpreter(&path).expect("inspect load segment past EOF"),
+                detect_exec_interpreter(&bytes),
                 Some(ExecInterpreter::ElfLoader(PathBuf::from("/lib/ld-test.so"))),
                 "filesz={filesz}"
             );
         }
-        std::fs::remove_file(&path).expect("remove ELF fixture");
     }
 
     #[test]
@@ -3665,92 +2976,43 @@ mod tests {
         bytes[32..40].copy_from_slice(&phoff.to_le_bytes());
         bytes[54..56].copy_from_slice(&64u16.to_le_bytes());
 
-        let path = std::env::temp_dir().join(format!(
-            "tino-oversized-elf-phentsize-{}",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes).expect("write oversized ELF entry fixture");
-        let interpreter = detect_exec_interpreter(&path).expect("inspect oversized ELF entries");
-        let _ = std::fs::remove_file(&path);
+        let interpreter = detect_exec_interpreter(bytes);
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_elf_without_load_segment() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-without-load-fallback");
-        let path = root.join("program");
-        std::fs::write(&path, minimal_elf64()).expect("write no-load ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat no-load ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod no-load ELF fixture");
-
-        let interpreter = detect_exec_interpreter(&path).expect("detect no-load ELF fallback");
+        let interpreter = detect_exec_interpreter(minimal_elf64());
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_static_elf_without_executable_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-without-exec-entry-fallback");
-        let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_load_segment(&mut bytes, 0x0040_0000, 1, 1, 0);
-        std::fs::write(&path, bytes).expect("write invalid static ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat invalid static ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod invalid static ELF fixture");
 
-        let interpreter =
-            detect_exec_interpreter(&path).expect("detect invalid static ELF fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_overflowing_load_segment() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-overflowing-load-fallback");
-        let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_load_segment(&mut bytes, u64::MAX, 0, 1, 1);
-        std::fs::write(&path, bytes).expect("write overflowing load ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat overflowing load ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod overflowing load ELF fixture");
 
-        let interpreter =
-            detect_exec_interpreter(&path).expect("detect overflowing load ELF fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_keeps_valid_static_elf_without_shell_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("valid-static-elf-no-fallback");
-        let path = root.join("program");
         let mut bytes = minimal_elf64();
         set_minimal_elf64_executable_load_segment(&mut bytes);
-        std::fs::write(&path, bytes).expect("write valid-looking static ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat valid-looking static ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod valid-looking static ELF fixture");
 
-        let interpreter = detect_exec_interpreter(&path).expect("detect static ELF");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, None);
     }
@@ -3768,131 +3030,84 @@ mod tests {
     ))]
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_non_native_elf_machine() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-non-native-machine-fallback");
-        let path = root.join("program");
         let mut bytes = minimal_elf64();
         bytes[18..20].copy_from_slice(&0u16.to_le_bytes());
         let load_ph = 64;
         bytes[load_ph..load_ph + 4].copy_from_slice(&1u32.to_le_bytes());
         bytes[load_ph + 32..load_ph + 40].copy_from_slice(&1u64.to_le_bytes());
-        std::fs::write(&path, bytes).expect("write non-native ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat non-native ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod non-native ELF fixture");
 
-        let interpreter = detect_exec_interpreter(&path).expect("detect non-native ELF fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_elf_with_invalid_program_header_offset() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("elf-invalid-phoff-fallback");
-        let path = root.join("program");
         let mut bytes = minimal_elf64();
         bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        std::fs::write(&path, bytes).expect("write invalid phoff ELF fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat invalid phoff ELF fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod invalid phoff ELF fixture");
 
-        let interpreter = detect_exec_interpreter(&path).expect("detect invalid phoff fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_text_without_shebang() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("execvp-shell-fallback");
-        let path = root.join("script");
-        std::fs::write(&path, b"echo ok\n").expect("write text executable fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat text executable fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod text executable fixture");
-
-        let interpreter = detect_exec_interpreter(&path).expect("detect execvp shell fallback");
+        let interpreter = detect_exec_interpreter(b"echo ok\n");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_empty_shebang() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("empty-shebang-fallback");
-        let path = root.join("script");
-        std::fs::write(&path, b"#!\necho ok\n").expect("write empty shebang fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat empty shebang fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod empty shebang fixture");
-
-        let interpreter = detect_exec_interpreter(&path).expect("detect empty shebang fallback");
+        let interpreter = detect_exec_interpreter(b"#!\necho ok\n");
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_adds_execvp_shell_for_unterminated_long_shebang() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("long-shebang-fallback");
-        let path = root.join("script");
         let mut bytes = b"#!/bin/sh".to_vec();
         bytes.extend(std::iter::repeat_n(b'x', LINUX_BINPRM_BUF_SIZE));
         bytes.extend_from_slice(b"\necho ok\n");
-        std::fs::write(&path, bytes).expect("write long shebang fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat long shebang fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod long shebang fixture");
 
-        let interpreter =
-            detect_exec_interpreter(&path).expect("detect unterminated long shebang fallback");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(interpreter, Some(ExecInterpreter::ShellFallback));
     }
 
     #[test]
     fn detect_exec_interpreters_limits_shebang_argument_to_kernel_buffer() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("kernel-buffer-shebang");
-        let path = root.join("script");
         let mut bytes = b"#!/bin/sh ".to_vec();
         bytes.extend(std::iter::repeat_n(b'x', LINUX_BINPRM_BUF_SIZE));
         bytes.extend_from_slice(b"\necho ok\n");
-        std::fs::write(&path, bytes).expect("write kernel buffer shebang fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat kernel buffer shebang fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod kernel buffer shebang fixture");
 
-        let interpreter =
-            detect_exec_interpreter(&path).expect("detect kernel-buffer-limited shebang");
+        let interpreter = detect_exec_interpreter(bytes);
 
         assert_eq!(
             interpreter,
-            Some(ExecInterpreter::ShebangCandidate {
-                path: "/bin/sh".into(),
-                argument: "x".repeat(245).into(),
-            })
+            Some(ExecInterpreter::Shebang(
+                "/bin/sh".into(),
+                Some("x".repeat(245).into()),
+            ))
         );
+    }
+
+    fn parse_shebang_exec_paths(bytes: &[u8]) -> Vec<String> {
+        let Some((path, argument)) = parse_shebang(bytes) else {
+            return Vec::new();
+        };
+        let mut paths = vec![path.to_string_lossy().into_owned()];
+        if let Some(argument) = argument
+            && is_env_interpreter(path.as_os_str().as_bytes())
+        {
+            match parse_env_argument(argument, &ExecContext::from_env([]), None) {
+                Ok(Some(command)) => paths.push(command.command),
+                Ok(None) => {}
+                Err(reason) => paths.push(reason.to_owned()),
+            }
+        }
+        paths
     }
 
     #[test]
@@ -3917,47 +3132,22 @@ mod tests {
 
     #[test]
     fn detect_exec_interpreters_keeps_relative_shebang_interpreter_without_shell_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("relative-shebang");
-        let path = root.join("script");
-        std::fs::write(&path, b"#!bad\necho should-not-run\n")
-            .expect("write relative shebang fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat relative shebang fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod relative shebang fixture");
-
-        let interpreter =
-            detect_exec_interpreter(&path).expect("detect relative shebang interpreter");
+        let interpreter = detect_exec_interpreter(b"#!bad\necho should-not-run\n");
 
         assert_eq!(
             interpreter,
-            Some(ExecInterpreter::Candidate(PathBuf::from("./bad"))),
+            Some(ExecInterpreter::Shebang("./bad".into(), None)),
             "relative shebang must not imply /bin/sh fallback"
         );
     }
 
     #[test]
     fn detect_exec_interpreters_does_not_trim_carriage_return_from_shebang() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = test_dir("crlf-shebang");
-        let path = root.join("script");
-        std::fs::write(&path, b"#!/bin/sh\r\necho should-not-run\n")
-            .expect("write CRLF shebang fixture");
-        let mut perms = std::fs::metadata(&path)
-            .expect("stat CRLF shebang fixture")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod CRLF shebang fixture");
-
-        let interpreter = detect_exec_interpreter(&path).expect("detect CRLF shebang");
+        let interpreter = detect_exec_interpreter(b"#!/bin/sh\r\necho should-not-run\n");
 
         assert_eq!(
             interpreter,
-            Some(ExecInterpreter::Candidate(PathBuf::from("/bin/sh\r"))),
+            Some(ExecInterpreter::Shebang("/bin/sh\r".into(), None)),
             "CR must remain part of the kernel interpreter path"
         );
     }
@@ -3985,6 +3175,16 @@ mod tests {
             vec!["/bin/sh\r"]
         );
         assert_eq!(parse_shebang_exec_paths(b"#! \t\r\n"), vec!["./\r"]);
+    }
+
+    #[test]
+    fn shebang_preserves_argument_bytes_up_to_the_first_terminator() {
+        for suffix in [b"".as_slice(), b"\nignored", b"\0ignored\n"] {
+            let script = [b"#! \t/bin/sh\t  a\tb\r \t".as_slice(), suffix].concat();
+            let (path, argument) = parse_shebang(&script).unwrap();
+            assert_eq!(path, Path::new("/bin/sh"));
+            assert_eq!(argument, Some(OsStr::new("a\tb\r")));
+        }
     }
 
     #[test]
@@ -4042,19 +3242,9 @@ mod tests {
 
     #[test]
     fn env_alias_discovery_respects_multicall_applet_names() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
-        struct IdentityGuard;
-        impl Drop for IdentityGuard {
-            fn drop(&mut self) {
-                TEST_ENV_IDENTITY_PATHS.with(|paths| paths.replace(None));
-            }
-        }
-        let _guard = IdentityGuard;
         let root = test_dir("env-multicall");
-        let main = root.join("main");
-        let helper = root.join("helper");
-        std::fs::copy("/bin/false", &helper).unwrap();
         for layout in ["standalone", "symlink", "hardlink"] {
             let dir = root.join(layout);
             std::fs::create_dir(&dir).unwrap();
@@ -4083,28 +3273,12 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             let named_alias = bin.join("env");
             symlink(&env, &named_alias).unwrap();
-            TEST_ENV_IDENTITY_PATHS.with(|paths| paths.replace(Some((env, shell))));
-            for (interpreter, discovers_helper) in
-                [(&alias, layout == "standalone"), (&named_alias, true)]
+            for (interpreter, expected) in [(&alias, layout == "standalone"), (&named_alias, true)]
             {
-                std::fs::write(
-                    &main,
-                    format!("#!{} {}\n", interpreter.display(), helper.display()),
-                )
-                .unwrap();
-                std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755)).unwrap();
-                let config = build_landlock_config(&Cli {
-                    exec_allow: vec![main.to_str().unwrap().into()],
-                    ..Cli::default()
-                })
-                .unwrap()
-                .unwrap();
+                let metadata = std::fs::metadata(interpreter).unwrap();
                 assert_eq!(
-                    config
-                        .exec_allow_paths
-                        .iter()
-                        .any(|path| path.path() == helper),
-                    discovers_helper,
+                    env_reference_matches(interpreter, &metadata, &env, &shell),
+                    expected,
                     "env layout {layout}, shebang {interpreter:?}"
                 );
             }
@@ -4179,200 +3353,90 @@ mod tests {
             ),
             vec!["/usr/bin/env", "-u"]
         );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env --split-string=--chdir /tmp /bin/sh\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env --spl=/bin/sh\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --spl=/bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --spl /bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --chd / PATH=bin sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --un PATH /bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --deb --lis /bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
+        for argument in [
+            "--split-string=--chdir /tmp /bin/sh",
+            "--spl=/bin/sh",
+            "-S --spl=/bin/sh -c true",
+            "-S --spl /bin/sh -c true",
+            "-S --un PATH /bin/sh -c true",
+            "-S --deb --lis /bin/sh -c true",
+            "-S -iu OLD /bin/sh -c true",
+            "-S -ia NAME /bin/sh -c true",
+            "-S --block-signal=TERM,15,015,SIG15 /bin/sh -c true",
+            "-S --block-signal=STOP --default-signal=TERM /bin/sh",
+            "-S --block-signal=CHLD,XCPU,RTMIN+1,RTMAX-1 /bin/sh",
+            "-S --default-signal=CHLD --ignore-signal=URG /bin/sh",
+        ] {
+            let script = format!("#!/usr/bin/env {argument}\n");
+            assert_eq!(
+                parse_shebang_exec_paths(script.as_bytes()),
+                ["/usr/bin/env", "/bin/sh"],
+                "{argument:?}"
+            );
+        }
         assert_eq!(
             parse_shebang_exec_paths(b"#!/usr/bin/env -S -- NAME=value -tool --flag\n"),
-            vec!["/usr/bin/env", "-tool"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S -iu OLD /bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S -ia NAME /bin/sh -c true\n"),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S --block-signal=TERM,15,015,SIG15 /bin/sh -c true\n"
-            ),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S --block-signal=STOP --default-signal=TERM /bin/sh\n"
-            ),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S --block-signal=CHLD,XCPU,RTMIN+1,RTMAX-1 /bin/sh\n"
-            ),
-            vec!["/usr/bin/env", "/bin/sh"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S --default-signal=CHLD --ignore-signal=URG /bin/sh\n"
-            ),
-            vec!["/usr/bin/env", "/bin/sh"]
+            ["/usr/bin/env", "-tool"]
         );
     }
 
     #[test]
     fn parse_shebang_exec_paths_ignores_invalid_env_options() {
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --not-an-env-option /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --ignore /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --d /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --debug=value /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --ver /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S -q /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --help /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S -0 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --unset= /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --unset = /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S -u= /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                br"#!/usr/bin/env -S --chdir '' /bin/sh
-"
-            ),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                br"#!/usr/bin/env -S -C '' /bin/sh
-"
-            ),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S --chdir /definitely/missing/tino-env-chdir /bin/sh\n"
-            ),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(
-                b"#!/usr/bin/env -S -C /definitely/missing/tino-env-chdir /bin/sh\n"
-            ),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=NOPE /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --default-signal=0 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=+15 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=SIG+15 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=32 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --default-signal=33 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --ignore-signal=KILL /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --default-signal=STOP /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMIN+99 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMAX-99 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMIN+-1 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMIN++1 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMAX--1 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(b"#!/usr/bin/env -S --block-signal=RTMAX-+1 /bin/sh\n"),
-            vec!["/usr/bin/env"]
-        );
+        for option in [
+            "--not-an-env-option",
+            "--ignore",
+            "--d",
+            "--debug=value",
+            "--list-signal-handling=value",
+            "--ignore-environment=value",
+            "--=value",
+            "--ver",
+            "-q",
+            "--help",
+            "--null",
+            "-0",
+            "--unset=",
+            "--unset =",
+            "-u=",
+            "--chdir ''",
+            "-C ''",
+            "--chdir /definitely/missing/tino-env-chdir",
+            "-C /definitely/missing/tino-env-chdir",
+            "--block-signal=NOPE",
+            "--default-signal=0",
+            "--block-signal=+15",
+            "--block-signal=SIG+15",
+            "--block-signal=32",
+            "--default-signal=33",
+            "--ignore-signal=KILL",
+            "--default-signal=STOP",
+        ] {
+            let script = format!("#!/usr/bin/env -S {option} /bin/sh\n");
+            assert_eq!(
+                parse_shebang_exec_paths(script.as_bytes()),
+                ["/usr/bin/env"],
+                "{option:?}"
+            );
+        }
+        for signal in [
+            "RTMIN+99",
+            "RTMAX-99",
+            "RTMIN+-1",
+            "RTMIN++1",
+            "RTMAX--1",
+            "RTMAX-+1",
+            "RTMIN ",
+            "RTMIN + 1",
+            "RTMAX -1 ",
+            "RTMIN\u{a0}+1",
+        ] {
+            let script = format!("#!/usr/bin/env -S --block-signal='{signal}' /bin/sh\n");
+            assert_eq!(
+                parse_shebang_exec_paths(script.as_bytes()),
+                ["/usr/bin/env"],
+                "{signal:?}"
+            );
+        }
     }
 
     #[test]
@@ -4417,6 +3481,7 @@ mod tests {
             (r"'/bin/with\_space'", r"/bin/with\_space"),
             (r"'/bin/with\cvalue'", r"/bin/with\cvalue"),
             (r#""/bin/with\\slash""#, r"/bin/with\slash"),
+            (r"\n\t\r\f\v", "\n\t\r\x0c\x0b"),
         ] {
             assert_eq!(
                 split_env_split_string(raw, &context),
@@ -4424,7 +3489,16 @@ mod tests {
                 "{raw:?}"
             );
         }
-        for raw in [r"/bin/with\avalue", r"/bin/with\bvalue", r#""/bin/sh\c""#] {
+        assert_eq!(
+            split_env_split_string(r#"''\_工具"箱"\_\#tag\cignored"#, &context).unwrap(),
+            ["", "工具箱", "#tag"]
+        );
+        for raw in [
+            r"/bin/with\avalue",
+            r"/bin/with\bvalue",
+            r#""/bin/sh\c""#,
+            "tail\\",
+        ] {
             assert_eq!(split_env_split_string(raw, &context), None, "{raw:?}");
         }
     }
@@ -4447,12 +3521,7 @@ mod tests {
         for input in ["-iS ${CMD} /bin/echo", "-S -u CMD -S ${CMD} /bin/echo"] {
             let command = env_shebang_command(input, &context, None).unwrap().unwrap();
             assert_eq!(command.command, "/bin/sh");
-            assert!(
-                !command
-                    .context
-                    .environment
-                    .contains_key(std::ffi::OsStr::new("CMD"))
-            );
+            assert!(!command.context.environment.contains_key(OsStr::new("CMD")));
         }
     }
 
@@ -4575,6 +3644,20 @@ mod tests {
     }
 
     #[test]
+    fn nested_env_split_can_take_option_values_from_the_remaining_arguments() {
+        let context = ExecContext::from_env([("OLD".into(), "value".into())]);
+        let command = env_shebang_command(r#"-S -S "-i -C" /tmp PATH=/bin sh"#, &context, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.command, "sh");
+        assert_eq!(command.context.cwd.as_deref(), Some(Path::new("/tmp")));
+        assert_eq!(
+            *command.context.environment,
+            BTreeMap::from([("PATH".into(), "/bin".into())])
+        );
+    }
+
+    #[test]
     fn env_chdir_applies_final_option_relative_to_inherited_directory() {
         let context = ExecContext {
             cwd: Some(PathBuf::from("/")),
@@ -4591,38 +3674,32 @@ mod tests {
         );
     }
 
+    fn assert_env_resolves_tool(root: &Path, argument: &str, tool: &Path) {
+        let script = root.join("script");
+        write_executable(&script, format!("#!/usr/bin/env {argument}\n"));
+        let mut allowed = PinnedPaths::new();
+        context_at(root)
+            .insert_exec_path(
+                &mut allowed,
+                ExecAllowMode::Strict,
+                script.to_str().unwrap(),
+            )
+            .unwrap();
+        for path in [Path::new("/usr/bin/env"), tool] {
+            assert!(includes_path(&allowed, path), "{argument}: {allowed:?}");
+        }
+    }
+
     #[test]
     fn parse_shebang_exec_paths_uses_env_path_assignment() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("env-shebang-path");
-        let bin_dir = root.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("create env PATH dir");
-        let tool = bin_dir.join("python3");
-        std::fs::write(&tool, b"fake python\n").expect("write fake python");
-        let mut perms = std::fs::metadata(&tool)
-            .expect("stat fake python")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tool, perms).expect("chmod fake python");
-        let shebang = format!(
-            "#!/usr/bin/env -S -i PATH={} python3 -u\nprint('ok')\n",
-            bin_dir.display()
-        );
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env".to_string(), tool.display().to_string()]
-        );
-
-        let after_double_dash = format!(
-            "#!/usr/bin/env -S -- PATH={} python3 -u\nprint('ok')\n",
-            bin_dir.display()
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(after_double_dash.as_bytes()),
-            vec!["/usr/bin/env".to_string(), tool.display().to_string()]
-        );
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let tool = bin.join("python3");
+        write_executable(&tool, "#!/bin/sh\n");
+        for argument in ["-S -i PATH=bin python3 -u", "-S -- PATH=bin python3 -u"] {
+            assert_env_resolves_tool(&root, argument, &tool);
+        }
     }
 
     #[test]
@@ -4639,46 +3716,19 @@ mod tests {
 
     #[test]
     fn parse_shebang_exec_paths_uses_env_chdir_for_relative_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = test_dir("env-shebang-chdir");
-        let app_dir = root.join("app");
-        let bin_dir = app_dir.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("create chdir PATH dir");
-        let tool = bin_dir.join("tool");
-        std::fs::write(&tool, b"fake tool\n").expect("write chdir tool");
-        let mut perms = std::fs::metadata(&tool)
-            .expect("stat chdir tool")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tool, perms).expect("chmod chdir tool");
-        let shebang = format!(
-            "#!/usr/bin/env -S --chdir {} PATH=bin tool\n",
-            app_dir.display()
-        );
-
-        assert_eq!(
-            parse_shebang_exec_paths(shebang.as_bytes()),
-            vec!["/usr/bin/env".to_string(), tool.display().to_string()]
-        );
-
-        let inline_short = format!(
-            "#!/usr/bin/env -S--chdir {} PATH=bin tool\n",
-            app_dir.display()
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(inline_short.as_bytes()),
-            vec!["/usr/bin/env".to_string(), tool.display().to_string()]
-        );
-
-        let inline_long = format!(
-            "#!/usr/bin/env --split-string=--chdir {} PATH=bin tool\n",
-            app_dir.display()
-        );
-        assert_eq!(
-            parse_shebang_exec_paths(inline_long.as_bytes()),
-            vec!["/usr/bin/env".to_string(), tool.display().to_string()]
-        );
+        let bin = root.join("app/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("tool");
+        write_executable(&tool, "#!/bin/sh\n");
+        for argument in [
+            "-S --chdir app PATH=bin tool",
+            "-S--chdir app PATH=bin tool",
+            "--split-string=--chdir app PATH=bin tool",
+            "-S --chd app PATH=bin tool",
+        ] {
+            assert_env_resolves_tool(&root, argument, &tool);
+        }
     }
 
     fn minimal_elf64() -> Vec<u8> {

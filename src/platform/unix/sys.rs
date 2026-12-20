@@ -1,23 +1,26 @@
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 pub(super) type Result<T> = std::result::Result<T, Errno>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct Errno(i32);
+pub(super) struct Errno(i32);
 
 impl Errno {
     pub(super) const E2BIG: Self = Self(libc::E2BIG);
     pub(super) const EACCES: Self = Self(libc::EACCES);
     pub(super) const EAGAIN: Self = Self(libc::EAGAIN);
+    const EBADF: Self = Self(libc::EBADF);
     pub(super) const ECHILD: Self = Self(libc::ECHILD);
     pub(super) const EINVAL: Self = Self(libc::EINVAL);
     pub(super) const EINTR: Self = Self(libc::EINTR);
     pub(super) const EIO: Self = Self(libc::EIO);
+    pub(super) const ELOOP: Self = Self(libc::ELOOP);
+    pub(super) const ENAMETOOLONG: Self = Self(libc::ENAMETOOLONG);
     pub(super) const ENOENT: Self = Self(libc::ENOENT);
     pub(super) const ENOEXEC: Self = Self(libc::ENOEXEC);
     pub(super) const ENOSYS: Self = Self(libc::ENOSYS);
@@ -74,39 +77,6 @@ pub(super) enum ForkResult {
     Parent { child: Pid },
     Child,
 }
-
-#[allow(clippy::upper_case_acronyms)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub(crate) enum Signal {
-    SIGHUP = libc::SIGHUP,
-    SIGINT = libc::SIGINT,
-    SIGQUIT = libc::SIGQUIT,
-    SIGILL = libc::SIGILL,
-    SIGTRAP = libc::SIGTRAP,
-    SIGABRT = libc::SIGABRT,
-    SIGBUS = libc::SIGBUS,
-    SIGFPE = libc::SIGFPE,
-    SIGKILL = libc::SIGKILL,
-    SIGUSR1 = libc::SIGUSR1,
-    SIGSEGV = libc::SIGSEGV,
-    SIGUSR2 = libc::SIGUSR2,
-    SIGPIPE = libc::SIGPIPE,
-    SIGALRM = libc::SIGALRM,
-    SIGTERM = libc::SIGTERM,
-    SIGCHLD = libc::SIGCHLD,
-    SIGCONT = libc::SIGCONT,
-    SIGWINCH = libc::SIGWINCH,
-    SIGTSTP = libc::SIGTSTP,
-    SIGTTIN = libc::SIGTTIN,
-    SIGTTOU = libc::SIGTTOU,
-    SIGSYS = libc::SIGSYS,
-}
-
-pub(super) use Signal::{
-    SIGABRT, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSYS,
-    SIGTERM, SIGTRAP, SIGTTIN, SIGTTOU,
-};
 
 pub(crate) struct DiagnosticWriteGuard {
     restore_mask: SigSet,
@@ -179,9 +149,17 @@ pub(crate) enum DiagnosticTarget {
 }
 
 impl DiagnosticTarget {
+    pub(crate) fn stderr() -> Option<Self> {
+        Self::open_stderr(false)
+    }
+
+    pub(super) fn prepare_terminal_stderr() -> Option<Self> {
+        Self::open_stderr(true)
+    }
+
     // Only stack storage and async-signal-safe calls are used so exec failure
     // diagnostics can use the same writer after fork.
-    pub(crate) fn stderr() -> Option<Self> {
+    fn open_stderr(before_landlock: bool) -> Option<Self> {
         // Pin the descriptor before classifying it: configuration-only calls
         // can run in hosts whose other threads redirect stderr with dup2.
         let fd = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
@@ -205,11 +183,17 @@ impl DiagnosticTarget {
         }
         let kind = original.st_mode & libc::S_IFMT;
         // Opening Linux's /dev/ptmx (5:2) would create a new terminal pair.
-        // Leave that descriptor and non-terminal character devices alone.
-        let terminal = kind == libc::S_IFCHR
+        // isatty can report ENOTTY for a denied ioctl on musl. Query the
+        // terminal settings directly so denial cannot lead to a blocking write.
+        let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let possible_terminal = kind == libc::S_IFCHR
             && original.st_rdev != libc::makedev(5, 2)
-            && unsafe { libc::isatty(fd) } == 1;
-        if kind == libc::S_IFIFO || terminal {
+            && (unsafe { libc::tcgetattr(fd, attrs.as_mut_ptr()) } == 0
+                || Errno::last().raw() != libc::ENOTTY);
+        if before_landlock && !possible_terminal {
+            return None;
+        }
+        if kind == libc::S_IFIFO || possible_terminal {
             use std::io::Write as _;
 
             // Isolate O_NONBLOCK from the managed command. Refer to the pinned
@@ -229,7 +213,9 @@ impl DiagnosticTarget {
             } else if kind == libc::S_IFIFO {
                 Some(Self::InheritedPipe(pinned))
             } else {
-                None
+                // A duplicate can still be obtained after restriction. Holding
+                // it now could take the last descriptor needed by the ruleset.
+                (!before_landlock && flags & libc::O_NONBLOCK != 0).then_some(Self::Direct(pinned))
             }
         } else if kind == libc::S_IFSOCK {
             Some(Self::Socket(pinned))
@@ -256,7 +242,7 @@ impl DiagnosticTarget {
             buffer: [0; libc::PIPE_BUF],
             buffered: 0,
         };
-        let _ = writeln!(writer, "{args}");
+        let _ = writeln!(writer, "{args}").and_then(|()| writer.flush());
     }
 }
 
@@ -301,27 +287,21 @@ impl DiagnosticWriter {
 }
 
 impl fmt::Write for DiagnosticWriter {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+    fn write_str(&mut self, mut value: &str) -> fmt::Result {
         // Keep a short diagnostic in one pipe write or socket record even when
-        // the formatter produces several fragments. Longer messages stream out.
-        let mut bytes = value.as_bytes();
-        while !bytes.is_empty() {
-            let count = bytes.len().min(self.buffer.len() - self.buffered);
-            let (part, rest) = bytes.split_at(count);
-            self.buffer[self.buffered..self.buffered + count].copy_from_slice(part);
+        // the formatter produces several fragments. Each record must be valid UTF-8.
+        while !value.is_empty() {
+            let space = &mut self.buffer[self.buffered..];
+            let count = value.floor_char_boundary(space.len());
+            let (part, rest) = value.split_at(count);
+            space[..count].copy_from_slice(part.as_bytes());
             self.buffered += count;
-            if self.buffered == self.buffer.len() {
+            if !rest.is_empty() {
                 self.flush()?;
             }
-            bytes = rest;
+            value = rest;
         }
         Ok(())
-    }
-}
-
-impl Drop for DiagnosticWriter {
-    fn drop(&mut self) {
-        let _ = self.flush();
     }
 }
 
@@ -387,7 +367,7 @@ impl SignalAction {
         self.previous.sa_sigaction == libc::SIG_IGN
     }
 
-    pub(super) fn reset_caught_handlers() -> Result<()> {
+    pub(super) fn reset_child_handlers(ignore_sigchld: bool) -> Result<()> {
         let realtime_min = libc::SIGRTMIN();
         for signal in 1..=libc::SIGRTMAX() {
             // The libc implementation reserves low realtime signal numbers
@@ -396,6 +376,16 @@ impl SignalAction {
                 || signal == libc::SIGSTOP
                 || (32..realtime_min).contains(&signal)
             {
+                continue;
+            }
+            // Rust ignores SIGPIPE in the supervisor. The child needs the default.
+            if signal == libc::SIGPIPE {
+                Self::set_default(signal)?;
+                continue;
+            }
+            // The supervisor temporarily replaced the caller's SIGCHLD disposition.
+            if signal == libc::SIGCHLD && ignore_sigchld {
+                Self::set_ignored_raw(signal)?;
                 continue;
             }
             let mut action = unsafe { zeroed::<libc::sigaction>() };
@@ -409,8 +399,8 @@ impl SignalAction {
         Ok(())
     }
 
-    pub(super) fn set_default(signal: Signal) -> Result<Self> {
-        Self::replace(signal as i32, libc::SIG_DFL)
+    pub(super) fn set_default(signal: libc::c_int) -> Result<Self> {
+        Self::replace(signal, libc::SIG_DFL)
     }
 
     pub(super) fn set_ignored_raw(signal: libc::c_int) -> Result<Self> {
@@ -429,7 +419,7 @@ impl SignalAction {
         Ok(Self { signal, previous })
     }
 
-    pub(super) fn restore(&self) -> Result<()> {
+    pub(super) fn restore(self) -> Result<()> {
         // SAFETY: the action was captured by sigaction for this signal.
         errno_unit(unsafe {
             libc::sigaction(self.signal, &raw const self.previous, std::ptr::null_mut())
@@ -464,10 +454,6 @@ impl SigSet {
         // SAFETY: pointer is valid for writes.
         unsafe { libc::sigfillset(&raw mut set) };
         Self(set)
-    }
-
-    pub(super) fn remove(&mut self, signal: Signal) {
-        self.remove_raw(signal as libc::c_int);
     }
 
     pub(super) fn remove_raw(&mut self, signal: libc::c_int) {
@@ -510,22 +496,13 @@ impl SigSet {
         }
     }
 
-    pub(super) fn thread_get_mask() -> Result<Self> {
-        Self::capture_thread_mask(None)
-    }
-
     pub(super) fn block_on_thread(&self) -> Result<Self> {
-        Self::capture_thread_mask(Some(self))
-    }
-
-    fn capture_thread_mask(block: Option<&Self>) -> Result<Self> {
-        // SAFETY: sigset_t is plain old data and is immediately written by pthread_sigmask.
-        let mut set = unsafe { zeroed() };
-        let mask = block.map_or(std::ptr::null(), Self::as_ptr);
-        // SAFETY: a null mask queries only. Any supplied set is valid during the call.
-        let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, mask, &raw mut set) };
+        // SAFETY: both masks are valid for the duration of pthread_sigmask.
+        let mut previous = unsafe { zeroed() };
+        let rc =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, self.as_ptr(), &raw mut previous) };
         if rc == 0 {
-            Ok(Self(set))
+            Ok(Self(previous))
         } else {
             Err(Errno::from_raw(rc))
         }
@@ -548,16 +525,13 @@ impl SigSet {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PollFlags(libc::c_short);
-
-impl PollFlags {
-    pub(super) const fn readable(self) -> bool {
-        self.0 & libc::POLLIN != 0
-    }
-
-    pub(super) const fn failed(self) -> bool {
-        self.0 & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+fn check_poll_events(events: libc::c_short) -> Result<()> {
+    if events & libc::POLLNVAL != 0 {
+        Err(Errno::EBADF)
+    } else if events & (libc::POLLERR | libc::POLLHUP) != 0 {
+        Err(Errno::EIO)
+    } else {
+        Ok(())
     }
 }
 
@@ -601,17 +575,19 @@ impl SignalFd {
         }
     }
 
-    pub(super) fn poll(&self, timeout: PollTimeout) -> Result<PollFlags> {
+    pub(super) fn poll(&self, timeout: PollTimeout) -> Result<()> {
         let mut fd = libc::pollfd {
             fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: fd describes the owned signal descriptor and lives through poll.
-        if unsafe { libc::poll(&raw mut fd, 1, timeout.as_millis()) } == -1 {
-            return Err(Errno::last());
+        match errno_unit(unsafe { libc::poll(&raw mut fd, 1, timeout.as_millis()) }) {
+            Ok(()) => check_poll_events(fd.revents),
+            // Wake the caller to drain the nonblocking fd and recheck the deadline.
+            Err(Errno::EINTR) => Ok(()),
+            Err(err) => Err(err),
         }
-        Ok(PollFlags(fd.revents))
     }
 
     pub(super) fn accepts(&self, signal: libc::c_int) -> bool {
@@ -702,33 +678,25 @@ pub(super) unsafe fn fork_process() -> Result<ForkResult> {
     }
 }
 
-pub(super) fn exec_program(program: &CString, argv_ptrs: &[*const libc::c_char]) -> Result<!> {
-    // SAFETY: program and argv are valid NUL-terminated strings; argv_ptrs is
-    // terminated with a trailing null pointer as required by execvp(3).
-    let rc = unsafe { libc::execvp(program.as_ptr(), argv_ptrs.as_ptr()) };
-    debug_assert_eq!(rc, -1, "execvp only returns on error");
-    Err(Errno::last())
+/// # Safety
+/// `argv` must contain pointers to live C strings followed by a null pointer.
+pub(super) unsafe fn exec_program(program: &CStr, argv: &[*const libc::c_char]) -> Errno {
+    // SAFETY: the caller provides a valid argv. execvp only returns on failure.
+    unsafe { libc::execvp(program.as_ptr(), argv.as_ptr()) };
+    Errno::last()
 }
 
-pub(super) fn may_execute_at(fd: libc::c_int, path: &CStr) -> Result<bool> {
-    let mut flags = libc::AT_EACCESS;
-    if path.is_empty() {
-        flags |= libc::AT_EMPTY_PATH;
-    }
-    // SAFETY: path is NUL-terminated. An empty path refers to the pinned fd.
+pub(super) fn may_execute(fd: BorrowedFd<'_>) -> Result<bool> {
+    let fd = fd.as_raw_fd();
+    let flags = libc::AT_EACCESS | libc::AT_EMPTY_PATH;
+    // SAFETY: the empty path selects the pinned file for the duration of the borrow.
     let result = errno_unit(unsafe {
-        libc::syscall(libc::SYS_faccessat2, fd, path.as_ptr(), libc::X_OK, flags) as libc::c_int
+        libc::syscall(libc::SYS_faccessat2, fd, c"".as_ptr(), libc::X_OK, flags) as libc::c_int
     });
     let result = match result {
         Err(Errno::ENOSYS | Errno::EINVAL | Errno::EPERM) if access_uses_exec_credentials() => {
-            let fd_path;
-            let path = if path.is_empty() {
-                fd_path = CString::new(format!("/proc/self/fd/{fd}")).map_err(|_| Errno::EINVAL)?;
-                &fd_path
-            } else {
-                path
-            };
-            // SAFETY: the pathname refers to the same candidate as the original probe.
+            let path = CString::new(format!("/proc/self/fd/{fd}")).map_err(|_| Errno::EINVAL)?;
+            // SAFETY: the NUL-terminated path refers to the same pinned file.
             errno_unit(unsafe { libc::access(path.as_ptr(), libc::X_OK) })
         }
         result => result,
@@ -756,9 +724,9 @@ fn access_uses_exec_credentials() -> bool {
     }
 }
 
-pub(super) fn set_process_group(pid: Pid, pgid: Pid) -> Result<()> {
-    // SAFETY: arguments are plain process identifiers forwarded directly to libc.
-    errno_unit(unsafe { libc::setpgid(pid.as_raw(), pgid.as_raw()) })
+pub(super) fn create_process_group() -> Result<()> {
+    // SAFETY: both zeroes refer to the calling child and its own PID.
+    errno_unit(unsafe { libc::setpgid(0, 0) })
 }
 
 pub(super) fn process_group_of(pid: Pid) -> Result<Pid> {
@@ -804,11 +772,13 @@ pub(super) fn waitpid_group_nohang(pgid: Pid) -> Result<WaitStatus> {
 
 fn waitpid(selector: libc::pid_t, options: libc::c_int) -> Result<WaitStatus> {
     let mut status = 0;
-    // SAFETY: status points to writable storage for the selected child's state.
-    match unsafe { libc::waitpid(selector, &raw mut status, options) } {
-        0 => Ok(WaitStatus::StillAlive),
-        -1 => Err(Errno::last()),
-        pid => WaitStatus::from_raw(Pid::from_raw(pid), status),
+    loop {
+        // SAFETY: status points to writable storage for the selected child's state.
+        match errno_pid(unsafe { libc::waitpid(selector, &raw mut status, options) }) {
+            Err(Errno::EINTR) => continue,
+            Ok(Pid(0)) => return Ok(WaitStatus::StillAlive),
+            pid => return WaitStatus::from_raw(pid?, status),
+        }
     }
 }
 
@@ -877,13 +847,15 @@ mod tests {
     }
 
     #[test]
-    fn signal_fd_poll_flags_report_readiness_and_errors() {
-        assert!(!PollFlags(0).readable());
-        assert!(!PollFlags(0).failed());
-        assert!(PollFlags(libc::POLLIN).readable());
-        assert!(!PollFlags(libc::POLLIN).failed());
-        for flag in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
-            assert!(PollFlags(libc::POLLIN | flag).failed());
+    fn signal_fd_poll_errors_take_priority_over_readiness() {
+        for events in [0, libc::POLLIN] {
+            assert_eq!(check_poll_events(events), Ok(()));
+            assert_eq!(check_poll_events(events | libc::POLLERR), Err(Errno::EIO));
+            assert_eq!(check_poll_events(events | libc::POLLHUP), Err(Errno::EIO));
+            assert_eq!(
+                check_poll_events(events | libc::POLLNVAL),
+                Err(Errno::EBADF)
+            );
         }
     }
 

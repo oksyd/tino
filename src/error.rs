@@ -104,64 +104,29 @@ impl StdError for Error {
     }
 }
 
-impl From<std::io::Error> for Error {
-    fn from(value: std::io::Error) -> Self {
-        Self::msg(value.to_string())
-    }
-}
-
-impl From<std::ffi::NulError> for Error {
-    fn from(value: std::ffi::NulError) -> Self {
-        Self::msg(value.to_string())
-    }
-}
-
-impl From<std::str::Utf8Error> for Error {
-    fn from(value: std::str::Utf8Error) -> Self {
-        Self::msg(value.to_string())
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<crate::platform::unix::sys::Errno> for Error {
-    fn from(value: crate::platform::unix::sys::Errno) -> Self {
-        Self::msg(value.to_string())
-    }
-}
-
+/// Describe a failed operation and preserve the original error as its source.
 pub trait Context<T> {
-    fn context(self, message: impl Into<String>) -> Result<T>;
-
-    fn with_context<M>(self, f: impl FnOnce() -> M) -> Result<T>
+    fn context(self, message: impl Into<String>) -> Result<T>
     where
-        M: Into<String>;
+        Self: Sized,
+    {
+        self.with_context(|| message)
+    }
+
+    fn with_context<M: Into<String>>(self, f: impl FnOnce() -> M) -> Result<T>;
 }
 
 impl<T, E> Context<T> for std::result::Result<T, E>
 where
     E: StdError + Send + Sync + 'static,
 {
-    fn context(self, message: impl Into<String>) -> Result<T> {
-        self.map_err(|err| Error::with_source(message, err))
-    }
-
-    fn with_context<M>(self, f: impl FnOnce() -> M) -> Result<T>
-    where
-        M: Into<String>,
-    {
+    fn with_context<M: Into<String>>(self, f: impl FnOnce() -> M) -> Result<T> {
         self.map_err(|err| Error::with_source(f(), err))
     }
 }
 
 impl<T> Context<T> for Option<T> {
-    fn context(self, message: impl Into<String>) -> Result<T> {
-        self.ok_or_else(|| Error::msg(message))
-    }
-
-    fn with_context<M>(self, f: impl FnOnce() -> M) -> Result<T>
-    where
-        M: Into<String>,
-    {
+    fn with_context<M: Into<String>>(self, f: impl FnOnce() -> M) -> Result<T> {
         self.ok_or_else(|| Error::msg(f()))
     }
 }
@@ -185,6 +150,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn option_context_reports_missing_value() {
+        let error = None::<()>.context("missing command").unwrap_err();
+        assert_eq!(error.to_string(), "missing command");
+        assert!(error.source().is_none());
+        assert_eq!(error.exit_code(), 1);
+    }
+
+    #[test]
     fn exit_code_survives_nested_context() {
         for (error, expected) in [
             (Error::usage("bad option combination"), 2),
@@ -195,7 +168,15 @@ mod tests {
             assert_eq!(error.exit_code(), expected);
         }
         let result: std::io::Result<()> = Err(std::io::Error::from_raw_os_error(13));
-        assert_eq!(result.context("open file").unwrap_err().exit_code(), 1);
+        let error = result.context("open file").unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(error.to_string(), "open file");
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(source.raw_os_error(), Some(13));
         let error = crate::Cli::try_parse_from(["tino", "--unknown-option"])
             .context("parse options")
             .context("start service")

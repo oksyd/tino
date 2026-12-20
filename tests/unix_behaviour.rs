@@ -2,6 +2,8 @@
 
 mod common;
 
+use common::seccomp::{ALLOW, DENY, SYSCALL, arg, eq, restrict};
+
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -54,14 +56,31 @@ fn python3_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+fn unique_name(prefix: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    format!("{prefix}-{}-{nanos}", std::process::id())
+}
+
+fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(unique_name(prefix))
+}
+
+fn quoted_canonical_path(path: impl AsRef<std::path::Path>) -> String {
+    let path = std::fs::canonicalize(path).unwrap();
+    format!("\"{}\"", path.to_str().unwrap().escape_debug())
+}
+
+fn exec_paths(stdout: &[u8]) -> &str {
+    str::from_utf8(stdout)
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("exec_restrict.allow_paths:"))
+        .expect("missing execution allowlist")
 }
 
 fn write_exec_fixture(path: &std::path::Path, text: &str) {
@@ -105,12 +124,40 @@ fn exec_diagnostic_reaches_datagram_stderr_in_one_record() {
         .unwrap();
     assert_eq!(status.code(), Some(127));
     let expected = format!(
-        "tino: execvp failed for '{}': file not found; check the path or PATH lookup (errno 2)\n",
+        "tino: execvp failed for '{}': command or interpreter not found (errno 2)\n",
         missing.as_bytes().escape_ascii()
     );
     let mut record = [0; 1024];
     let len = reader.recv(&mut record).unwrap();
     assert_eq!(&record[..len], expected.as_bytes());
+}
+
+#[test]
+fn long_warnings_preserve_utf8_in_each_stderr_datagram() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    // Three-byte characters span multiple buffers regardless of the log prefix.
+    let value = "界".repeat(libc::PIPE_BUF);
+    let status = tino_command()
+        .env("TINO_SUBREAPER", &value)
+        .args(["--", "/bin/true"])
+        .stderr(OwnedFd::from(writer))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+
+    let mut warning = String::new();
+    let mut record = [0; libc::PIPE_BUF];
+    while !warning.ends_with('\n') {
+        let len = reader.recv(&mut record).unwrap();
+        warning.push_str(str::from_utf8(&record[..len]).unwrap());
+    }
+    assert_eq!(
+        warning,
+        format!("WARN tino: invalid boolean env default: TINO_SUBREAPER={value}\n")
+    );
 }
 
 #[test]
@@ -140,7 +187,7 @@ fn diagnostics_reach_inherited_pipe_without_reopen_permission() {
         (
             vec!["--unknown-option"],
             2,
-            "Try 'tino --help' for more information.\n",
+            "Try 'tino --help' for usage.\n",
         ),
         (vec![], 2, "Try 'tino --help' for usage.\n"),
     ] {
@@ -232,62 +279,38 @@ fn landlock_exec_allows_execute_only_main_by_absolute_path_and_path_search() {
     std::fs::remove_dir_all(root).expect("remove execute-only fixtures");
 }
 
+fn deny_syscall(command: &mut Command, syscall: libc::c_long) {
+    restrict(command, [SYSCALL, eq(syscall as u32, 0, 1), DENY, ALLOW]);
+}
+
 #[test]
 fn exec_path_search_keeps_commands_when_the_access_probe_is_unavailable() {
-    use std::os::unix::process::CommandExt;
-
     let root = unique_temp_dir("tino-filtered-exec-access");
     std::fs::create_dir(&root).unwrap();
     let root = std::fs::canonicalize(root).unwrap();
     let denied = root.join("pwd");
     let interpreter = root.join("interpreter");
     write_exec_fixture(&interpreter, "#!/bin/sh\n");
-    std::fs::write(&denied, format!("#!{}\n", interpreter.display())).unwrap();
+    std::fs::write(&denied, "#!./interpreter\n").unwrap();
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o641)).unwrap();
 
     let mut command = tino_command();
     command
+        .current_dir(&root)
         .env(
             "PATH",
             std::env::join_paths([root.as_path(), "/bin".as_ref()]).unwrap(),
         )
         .args(["--explain", "--exec-allow", "true", "--", "pwd"]);
     without_capabilities(&mut command);
-    // Model a container which permits exec but filters the optional access probe.
-    unsafe {
-        command.pre_exec(|| {
-            let op = |code, jf, k| libc::sock_filter { code, jt: 0, jf, k };
-            let mut filter = [
-                op(0x20, 0, 0), // load syscall number
-                op(0x15, 1, libc::SYS_faccessat2 as u32),
-                op(0x06, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-                op(0x06, 0, libc::SECCOMP_RET_ALLOW),
-            ];
-            let program = libc::sock_fprog {
-                len: filter.len() as u16,
-                filter: filter.as_mut_ptr(),
-            };
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
-                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == -1
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    deny_syscall(&mut command, libc::SYS_faccessat2);
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let paths = stdout
-        .lines()
-        .find(|line| line.starts_with("exec_restrict.allow_paths:"))
-        .unwrap();
-    for program in ["/bin/true", "/bin/pwd"] {
-        let canonical = std::fs::canonicalize(program).unwrap();
-        assert!(paths.contains(canonical.to_str().unwrap()), "{paths}");
+    assert_exec_paths(&output.stdout, &["/bin/true".as_ref(), "/bin/pwd".as_ref()]);
+    let paths = exec_paths(&output.stdout);
+    for excluded in [denied, interpreter] {
+        assert!(!paths.contains(&quoted_canonical_path(excluded)), "{paths}");
     }
-    assert!(!paths.contains(denied.to_str().unwrap()), "{paths}");
-    assert!(!paths.contains(interpreter.to_str().unwrap()), "{paths}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -309,12 +332,7 @@ fn landlock_exec_skips_main_without_effective_execute_permission() {
         without_capabilities(&mut command);
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .find(|line| line.starts_with("exec_restrict.allow_paths:"))
-            .unwrap()
-            .to_owned()
+        exec_paths(&output.stdout).to_owned()
     };
     // Neither the inaccessible script nor its shell should add a grant.
     let explicit_only = allow_paths(None);
@@ -381,13 +399,19 @@ fn landlock_exec_preserves_unexecutable_main_errors() {
     }
     let root = unique_temp_dir("tino-unexecutable-main");
     std::fs::create_dir(&root).expect("create unexecutable main fixture");
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
     let loop_path = root.join("loop");
     std::os::unix::fs::symlink("loop", &loop_path).expect("create symlink loop");
     let long_path = root.join("x".repeat(256));
     let fifo = root.join("fifo");
     let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o700) }, 0);
-    for path in [loop_path, long_path, fifo, "/dev/null".into()] {
+    for (path, reason) in [
+        (loop_path, "too many symbolic links or nested interpreters"),
+        (long_path, "path or file name too long"),
+        (fifo, "permission denied"),
+        ("/dev/null".into(), "permission denied"),
+    ] {
         for restricted in [false, true] {
             let mut command = tino_command();
             if restricted {
@@ -400,7 +424,8 @@ fn landlock_exec_preserves_unexecutable_main_errors() {
                 "path={path:?}, restricted={restricted}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stderr).contains("tino: execvp failed"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(reason), "{path:?}: {stderr}");
         }
         let output = tino_command()
             .arg("--exec-allow")
@@ -410,7 +435,6 @@ fn landlock_exec_preserves_unexecutable_main_errors() {
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "explicit path={path:?}");
     }
-    std::fs::remove_dir_all(root).expect("remove unexecutable main fixture");
 }
 
 // Locate ELF segments without depending on patchelf or a compiler. /bin/true
@@ -757,11 +781,9 @@ fn landlock_exec_matches_kernel_shebang_argument_truncation() {
     write_exec_fixture(&runner, "#!/bin/sh\nexit 37\n");
     write_exec_fixture(&extra, "#!/bin/sh\nexit 39\n");
     let script = root.join("main");
-    let command = extra.to_str().unwrap();
+    let command = "./runnerX";
     let prefix = "#!/usr/bin/env -S ";
-    let padding = 256usize
-        .checked_sub(prefix.len() + command.len())
-        .expect("fixture fits shebang buffer");
+    let padding = 256 - prefix.len() - command.len();
     write_exec_fixture(
         &script,
         &format!("{prefix}{}{command}\n", " ".repeat(padding)),
@@ -770,6 +792,7 @@ fn landlock_exec_matches_kernel_shebang_argument_truncation() {
     std::fs::create_dir(&allowed).unwrap();
     for allow in [None, Some(&allowed), Some(&script)] {
         let mut command = tino_command();
+        command.current_dir(&root);
         if let Some(path) = allow {
             command.arg("--exec-allow").arg(path);
         }
@@ -794,16 +817,14 @@ fn landlock_exec_preserves_env_dash_after_option_terminator() {
     let runner = root.join("runner");
     write_exec_fixture(&runner, "#!/bin/sh\nexit 37\n");
     let script = root.join("main");
-    write_exec_fixture(
-        &script,
-        &format!("#!/usr/bin/env -S -- - {}\n", runner.display()),
-    );
+    write_exec_fixture(&script, "#!/usr/bin/env -S -- - ./runner\n");
     for allow in [None, Some("/bin/true"), Some(script.to_str().unwrap())] {
         let mut command = tino_command();
         if let Some(path) = allow {
             command.args(["--exec-allow", path]);
         }
         let output = command
+            .current_dir(&root)
             .arg("--")
             .arg(&script)
             .output()
@@ -826,21 +847,18 @@ fn landlock_exec_preserves_env_single_quote_escapes() {
     let root = unique_temp_dir("tino-env-quote");
     std::fs::create_dir_all(&root).expect("create env quote fixtures");
     let script = root.join("main");
-    for name in ["runner'quoted", r"runner\slash"] {
+    for name in ["runner'quoted", r"runner\slash", "runner with spaces"] {
         let runner = root.join(name);
         write_exec_fixture(&runner, "#!/bin/sh\nexit 37\n");
-        let escaped = runner
-            .to_str()
-            .expect("runner path")
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'");
-        write_exec_fixture(&script, &format!("#!/usr/bin/env -S '{escaped}'\n"));
+        let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
+        write_exec_fixture(&script, &format!("#!/usr/bin/env -S './{escaped}'\n"));
         for allow in [None, Some("/bin/true"), Some(script.to_str().unwrap())] {
             let mut command = tino_command();
             if let Some(path) = allow {
                 command.args(["--exec-allow", path]);
             }
             let output = command
+                .current_dir(&root)
                 .arg("--")
                 .arg(&script)
                 .output()
@@ -875,20 +893,16 @@ fn landlock_exec_discovers_env_aliases_with_nested_context() {
     std::fs::create_dir(&allowed).unwrap();
     for (outer, inner) in [
         (
-            format!(
-                "#!{} -S PATH={} SELECTED=leaf runner\n",
-                alias.display(),
-                work.display()
-            ),
-            format!("#!{} -S ${{SELECTED}}\n", alias.display()),
+            "#!/proc/self/cwd/env -S PATH=work SELECTED=leaf runner\n",
+            "#!/proc/self/cwd/env -S ${SELECTED}\n",
         ),
         (
-            "#!./env -S -C work PATH=. SELECTED=leaf runner\n".to_owned(),
-            "#!../env -S ${SELECTED}\n".to_owned(),
+            "#!./env -S -C work PATH=. SELECTED=leaf runner\n",
+            "#!../env -S ${SELECTED}\n",
         ),
     ] {
-        write_exec_fixture(&main, &outer);
-        write_exec_fixture(&runner, &inner);
+        write_exec_fixture(&main, outer);
+        write_exec_fixture(&runner, inner);
         for allow in [None, Some(&allowed), Some(&main)] {
             let mut command = tino_command();
             command
@@ -922,12 +936,15 @@ fn landlock_exec_does_not_treat_an_unrelated_env_name_as_env() {
     let helper = root.join("helper");
     std::fs::copy("/bin/false", &helper).expect("copy helper executable");
     let main = root.join("main");
-    write_exec_fixture(&main, &format!("#!{} -S helper\n", interpreter.display()));
+    write_exec_fixture(&main, "#!./env -S helper\n");
     let allowed = root.join("empty");
     std::fs::create_dir(&allowed).unwrap();
     for allow in [None, Some(&allowed), Some(&main)] {
         let mut command = tino_command();
-        command.env("PATH", &root).env("TARGET", &helper);
+        command
+            .current_dir(&root)
+            .env("PATH", &root)
+            .env("TARGET", &helper);
         if let Some(path) = allow {
             command.arg("--exec-allow").arg(path);
         }
@@ -967,6 +984,10 @@ fn landlock_exec_preserves_env_chdir_behavior() {
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(blocked.join("nested")).unwrap();
     std::fs::create_dir(&allowed).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |root| {
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    });
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
     write_exec_fixture(&work.join("runner"), "#!/bin/sh\nexit 37\n");
     std::os::unix::fs::symlink("/usr/bin/env", root.join("env")).unwrap();
@@ -1005,28 +1026,21 @@ fn landlock_exec_preserves_env_chdir_behavior() {
         }
     }
     let runner = work.join("runner").canonicalize().unwrap();
+    let expected = quoted_canonical_path(&runner);
     for (dir, allowed) in [("work", true), ("blocked", false)] {
-        write_exec_fixture(
-            &main,
-            &format!("#!/usr/bin/env -S -C {dir} {}\n", runner.display()),
-        );
+        write_exec_fixture(&main, &format!("#!/usr/bin/env -S -C {dir} ${{RUNNER}}\n"));
         let mut command = tino_command();
         command
             .current_dir(&root)
+            .env("RUNNER", &runner)
             .args(["--explain", "--exec-allow"])
             .arg(&main);
         without_capabilities(&mut command);
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let paths = stdout
-            .lines()
-            .find(|line| line.starts_with("exec_restrict.allow_paths:"))
-            .unwrap();
-        assert_eq!(paths.contains(runner.to_str().unwrap()), allowed, "{paths}");
+        let paths = exec_paths(&output.stdout);
+        assert_eq!(paths.contains(&expected), allowed, "{paths}");
     }
-    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1059,10 +1073,7 @@ fn landlock_exec_preserves_env_unset_behavior() {
         ] {
             write_exec_fixture(
                 &main,
-                &format!(
-                    "#!{interpreter} -S {options} SELECTED=kept {}\n",
-                    runner.display()
-                ),
+                &format!("#!{interpreter} -S {options} SELECTED=kept ./runner\n"),
             );
             let expected = native_env_fixture_status(
                 Command::new(&main)
@@ -1095,6 +1106,7 @@ fn landlock_exec_preserves_env_signal_disposition_behavior() {
     }
     let root = unique_temp_dir("tino-env-signal-options");
     std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
     let runner = root.join("runner");
     write_exec_fixture(&runner, "#!/bin/sh\nexit 37\n");
     let allowed = root.join("empty");
@@ -1113,6 +1125,8 @@ fn landlock_exec_preserves_env_signal_disposition_behavior() {
         "--ignore-signal=NOPE --default-signal".to_owned(),
         "--ignore-signal=999 --default-signal".to_owned(),
         "--block-signal=34".to_owned(),
+        "--block-signal=RTMIN1,RTMIN-0,RTMAX+0".to_owned(),
+        "--block-signal='RTMIN +1,RTMAX -1'".to_owned(),
         "--ignore-signal=RTMIN+30".to_owned(),
     ];
     for signal in [32, 33] {
@@ -1126,10 +1140,7 @@ fn landlock_exec_preserves_env_signal_disposition_behavior() {
     }
     for interpreter in ["/usr/bin/env", "./env"] {
         for options in &cases {
-            write_exec_fixture(
-                &main,
-                &format!("#!{interpreter} -S {options} {}\n", runner.display()),
-            );
+            write_exec_fixture(&main, &format!("#!{interpreter} -S {options} ./runner\n"));
             let expected = native_env_fixture_status(Command::new(&main).current_dir(&root));
             for allow in [None, Some(&allowed), Some(&main)] {
                 let mut command = tino_command();
@@ -1147,7 +1158,6 @@ fn landlock_exec_preserves_env_signal_disposition_behavior() {
             }
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1166,31 +1176,25 @@ fn landlock_exec_preserves_nested_env_context() {
     }
     let cases = [
         (
-            format!("#!/usr/bin/env -S PATH={} runner\n", work.display()),
+            "#!/usr/bin/env -S PATH=work runner\n",
             "#!/usr/bin/env helper\n",
         ),
         (
-            format!(
-                "#!/usr/bin/env -S PATH={} SELECTED=helper runner\n",
-                work.display()
-            ),
+            "#!/usr/bin/env -S PATH=work SELECTED=helper runner\n",
             "#!/usr/bin/env -S ${SELECTED}\n",
         ),
+        ("#!/usr/bin/env -S -C work ./runner\n", "#!./helper\n"),
         (
-            "#!/usr/bin/env -S -C work ./runner\n".to_owned(),
-            "#!./helper\n",
-        ),
-        (
-            "#!/usr/bin/env -S -C work ./runner\n".to_owned(),
+            "#!/usr/bin/env -S -C work ./runner\n",
             "#!/usr/bin/env -S -C nested ./helper\n",
         ),
         (
-            "#!/usr/bin/env -S -C work PATH=. runner\n".to_owned(),
+            "#!/usr/bin/env -S -C work PATH=. runner\n",
             "#!/usr/bin/env helper\n",
         ),
     ];
     for (outer, inner) in cases {
-        write_exec_fixture(&start, &outer);
+        write_exec_fixture(&start, outer);
         write_exec_fixture(&runner, inner);
         for explicit in [
             None,
@@ -1227,25 +1231,22 @@ fn landlock_exec_discovers_shared_interpreter_in_each_environment() {
         return;
     }
     let root = unique_temp_dir("tino-shared-interpreter");
+    std::fs::create_dir(&root).unwrap();
     let shared = root.join("shared");
-    let first = root.join("first");
-    let second = root.join("second");
-    std::fs::create_dir_all(&first).expect("first env dir");
-    std::fs::create_dir_all(&second).expect("second env dir");
     write_exec_fixture(&shared, "#!/usr/bin/env helper\n");
-    for (dir, code) in [(&first, 11), (&second, 37)] {
+    for (name, code) in [("first", 11), ("second", 37)] {
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
         write_exec_fixture(
             &dir.join("probe"),
-            &format!("#!/usr/bin/env -S PATH={} runner\n", dir.display()),
+            &format!("#!/usr/bin/env -S PATH={name} runner\n"),
         );
         std::os::unix::fs::symlink(&shared, dir.join("runner")).expect("shared runner symlink");
         write_exec_fixture(&dir.join("helper"), &format!("#!/bin/sh\nexit {code}\n"));
     }
     let output = tino_command()
-        .env(
-            "PATH",
-            std::env::join_paths([&first, &second]).expect("PATH"),
-        )
+        .current_dir(&root)
+        .env("PATH", "first:second")
         .args([
             "--exec-allow",
             "probe",
@@ -1255,7 +1256,7 @@ fn landlock_exec_discovers_shared_interpreter_in_each_environment() {
             "exec \"$1\"",
             "sh",
         ])
-        .arg(second.join("probe"))
+        .arg("second/probe")
         .output()
         .expect("run second shared interpreter context");
     assert_eq!(
@@ -1579,13 +1580,28 @@ fn natural_main_exit_bounds_default_group_cleanup() {
 stop = {signal.SIGTERM}
 signal.pthread_sigmask(signal.SIG_BLOCK, stop)
 if os.fork():
+    # The original group still needs cleanup after the leader leaves it.
+    os.setpgid(0, os.getpgid(os.getppid()))
     os._exit(42)
 if signal.sigtimedwait(stop, 3):
     print("stopping", flush=True)
 time.sleep(3)
 print("outlived cleanup", flush=True)
 "#;
-    let output = tino_command()
+    let mut command = tino_command();
+    // Model a runtime that lets processes change only their own group.
+    restrict(
+        &mut command,
+        [
+            SYSCALL,
+            eq(libc::SYS_setpgid as u32, 0, 3),
+            arg(0),
+            eq(0, 1, 0),
+            DENY,
+            ALLOW,
+        ],
+    );
+    let output = command
         .args(["-s", "-g", "--", "python3", "-c", service])
         .output()
         .unwrap();
@@ -1631,24 +1647,17 @@ fn shutdown_grace_is_shared_by_main_and_descendant_cleanup() {
         return;
     }
     let script = r#"import os, signal, time
-reader, writer = os.pipe()
+# The worker inherits the blocked signal. Only the main process consumes it.
+stop = {signal.SIGTERM}
+signal.pthread_sigmask(signal.SIG_BLOCK, stop)
 pid = os.fork()
 if pid == 0:
-    os.close(reader)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    os.write(writer, b'1')
-    os.close(writer)
-    while True: time.sleep(1)
-else:
-    os.close(writer)
-    os.read(reader, 1)
-    os.close(reader)
-    def terminate(*_):
-        time.sleep(1.3)
-        os._exit(37)
-    signal.signal(signal.SIGTERM, terminate)
-    print(pid, flush=True)
-    while True: time.sleep(1)
+    time.sleep(5)
+    os._exit(1)
+print(pid, flush=True)
+signal.sigwait(stop)
+time.sleep(1.3)
+os._exit(37)
 "#;
     let mut child = tino_command()
         .args([
@@ -1799,16 +1808,6 @@ fn assert_landlock_preserves_exec_format(path: &std::path::Path, shell_stdout: O
     }
 }
 
-fn unique_abstract_socket_name(prefix: &str) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{prefix}-{}-{nanos}", std::process::id())
-}
-
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now().checked_add(timeout);
     loop {
@@ -1875,7 +1874,10 @@ fn help_flag_prints_usage_and_exits_successfully() {
     assert!(output.status.success(), "help flag exited with failure");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.starts_with("usage: tino [OPTIONS] [--] CMD [ARGS...]"),
+        stdout.starts_with("usage: tino [OPTIONS] [--] CMD [ARGS...]")
+            && stdout.contains("tino --explain [OPTIONS] [[--] CMD [ARGS...]]")
+            && stdout.contains("tino (--print-config | --write-config) [OPTIONS]")
+            && stdout.contains("tino --check-config\n"),
         "unexpected help output\n{}",
         stdout
     );
@@ -2014,29 +2016,24 @@ fn version_flag_prints_version_and_exits_successfully() {
 }
 
 #[test]
-fn unknown_argument_exits_with_parse_error() {
-    let output = tino_command()
-        .arg("--nope")
-        .output()
-        .expect("failed to run tino with unknown argument");
-
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "unexpected exit code for parse failure: {:?}",
-        output.status.code()
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("unexpected argument"),
-        "missing parse error message\n{}",
-        stderr
-    );
-    assert!(
-        stderr.contains("usage: tino [OPTIONS] [--] CMD [ARGS...]"),
-        "missing usage text in parse failure output\n{}",
-        stderr
-    );
+fn parse_errors_give_one_help_hint_without_requiring_a_command() {
+    for (option, reason) in [
+        ("--nope", "unexpected argument: --nope"),
+        ("--print-config", "--print-config does not accept CMD"),
+        ("--write-config", "--write-config does not accept CMD"),
+        ("--check-config", "--check-config does not accept CMD"),
+    ] {
+        let output = Command::new(tino_bin())
+            .args([option, "--", "/bin/true"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(output.stdout.is_empty(), "{option}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("ERROR tino: {reason}\nTry 'tino --help' for usage.\n")
+        );
+    }
 }
 
 #[test]
@@ -2070,28 +2067,66 @@ fn long_supervision_options_match_short_forms() {
 }
 
 #[test]
-fn usage_errors_return_two_without_running_a_command() {
+fn usage_errors_return_two_before_signal_setup() {
     for args in [
-        vec!["--print-config", "--", "/bin/sh", "-c", "printf unexpected"],
-        vec!["--write-config", "--", "/bin/sh", "-c", "printf unexpected"],
-        vec!["--explain", "--print-config", "--", "/bin/true"],
-        vec!["--write-allow", "relative", "--", "/bin/true"],
-        vec!["--expand-env", "--", "/bin/echo", "${UNFINISHED"],
-        vec!["--", ""],
+        &["--print-config", "--", "/bin/sh", "-c", "printf unexpected"][..],
+        &["--write-config", "--", "/bin/sh", "-c", "printf unexpected"],
+        &["--explain", "--print-config", "--", "/bin/true"],
+        &["--write-allow", "relative", "--", "/bin/true"],
+        // Reject the relative exec path before trying to open /dev/null as a directory.
+        &[
+            "--write-allow=/dev/null",
+            "--exec-allow=./service",
+            "--",
+            "/bin/true",
+        ],
+        &["--device-ioctl-allow", "dev", "--", "/bin/true"],
+        &["--expand-env", "--", "/bin/echo", "${UNFINISHED"],
+        &["--", ""],
     ] {
-        let output = tino_command().args(&args).output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let mut command = tino_command();
+        let output = command.args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
+        deny_syscall(&mut command, libc::SYS_signalfd4);
+        assert_eq!(command.output().unwrap(), output, "{args:?}");
     }
 }
 
 #[test]
+fn signal_read_failure_reports_the_operation_and_os_error() {
+    let mut command = tino_command();
+    // Fail the fixed-size signal read after the child exits.
+    restrict(
+        &mut command,
+        [
+            SYSCALL,
+            eq(libc::SYS_read as u32, 0, 3),
+            arg(2),
+            eq(size_of::<libc::signalfd_siginfo>() as u32, 0, 1),
+            DENY,
+            ALLOW,
+        ],
+    );
+    let output = command
+        .args(["-e", "1", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("read signalfd"), "{stderr}");
+    let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+    assert!(stderr.contains(&denied.to_string()), "{stderr}");
+}
+
+#[test]
 fn operational_failures_and_child_exit_codes_are_preserved() {
+    let mut command = tino_command();
+    deny_syscall(&mut command, libc::SYS_signalfd4);
+    let output = command.args(["--", "/bin/true"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("signalfd"));
+
     let missing = unique_temp_dir("tino-missing-allow-dir");
     let output = tino_command()
         .arg("--write-allow")
@@ -2188,6 +2223,14 @@ fn attached_flag_values_are_rejected_before_running_the_command() {
         "--no-config=false",
         "--restrict-warn-only=false",
         "--help=false",
+        "-h=false",
+        "-V=",
+        "-gh=false",
+        "-vV=false",
+        "-g=false",
+        "-s=false",
+        "-w=false",
+        "-v=2",
     ] {
         let output = tino_command()
             .args([flag, "--", "/bin/sh", "-c", "printf child-was-started"])
@@ -2235,7 +2278,7 @@ fn landlock_path_options_reject_relative_allow_paths() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--write-allow DIR must be absolute") && stderr.contains("'logs'"),
+        stderr.contains("--write-allow DIR must be an absolute path") && stderr.contains("'logs'"),
         "unexpected stderr:\n{stderr}"
     );
 }
@@ -2243,18 +2286,19 @@ fn landlock_path_options_reject_relative_allow_paths() {
 #[test]
 fn missing_command_exits_with_error() {
     let output = tino_command()
+        .env("TINO_KILL_PROCESS_GROUP", "bad")
+        .args(["-wvv", "--"])
         .output()
-        .expect("failed to run tino without args");
+        .expect("failed to run tino without a command");
 
     assert_eq!(
         output.status.code(),
         Some(2),
         "expected exit code 2 when CMD is missing"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("missing CMD (use --help)"),
-        "missing command error should be captured by the test\n{stderr}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "ERROR tino: missing CMD\nTry 'tino --help' for usage.\n"
     );
 }
 
@@ -2303,6 +2347,47 @@ fn default_run_preserves_parent_process_group() {
         child_pgid, parent_pgid,
         "default mode should not create a child process group"
     );
+}
+
+#[test]
+fn pgroup_failure_prevents_launch_even_with_exit_remapping() {
+    let mut command = tino_command();
+    deny_syscall(&mut command, libc::SYS_setpgid);
+    let output = command
+        .args(["-g", "-e", "1", "--", "/bin/echo", "started"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("child process group"));
+}
+
+#[test]
+fn child_signal_mask_failure_reports_errno_before_exec() {
+    let mut command = tino_command();
+    restrict(
+        &mut command,
+        [
+            SYSCALL,
+            eq(libc::SYS_rt_sigprocmask as u32, 0, 3),
+            arg(0),
+            eq(libc::SIG_SETMASK as u32, 0, 1),
+            DENY,
+            ALLOW,
+        ],
+    );
+    let output = command
+        .args(["-e1", "--", "/bin/echo", "started"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = format!(
+        "failed to restore signal mask in child (errno {})",
+        libc::EPERM
+    );
+    assert!(stderr.contains(&reason), "{stderr}");
 }
 
 #[test]
@@ -2357,20 +2442,23 @@ fn invalid_env_default_warning_escapes_control_bytes() {
 #[test]
 fn explain_validates_verbosity_environment_range() {
     for name in ["TINO_VERBOSITY", "TINI_VERBOSITY"] {
-        for (value, valid) in [("0", true), ("3", true), ("4", false), ("255", false)] {
-            let output = tino_command()
-                .env(name, value)
-                .arg("--explain")
-                .output()
-                .expect("explain environment verbosity");
-            assert!(output.status.success(), "{output:?}");
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let expected = format!("verbosity: {}", if valid { value } else { "0" });
-            assert!(stdout.lines().any(|line| line == expected), "{stdout}");
-            assert_eq!(
-                stdout.contains(&format!("invalid {name}=")),
-                !valid,
-                "{stdout}"
+        for value in ["0", "1", "2", "3"] {
+            assert_explain_lines(
+                tino_command().env(name, value),
+                &[
+                    &format!("verbosity: {value}"),
+                    &format!("verbosity.source: env:{name}"),
+                ],
+            );
+        }
+        for value in ["4", "255", "256", "-1", "noise", ""] {
+            assert_explain_lines(
+                tino_command().env(name, value),
+                &[
+                    "verbosity: 0",
+                    "verbosity.source: default",
+                    &format!("- invalid {name}={value}: expected 0-3"),
+                ],
             );
         }
     }
@@ -2417,48 +2505,74 @@ fn verbose_successful_command_reports_exit() {
 }
 
 #[test]
-fn remap_exit_zeroes_expected_codes() {
-    for (code, script) in [
-        ("1", "exit 1"),
-        ("3", "exit 3"),
-        ("126", "exit 126"),
-        ("127", "exit 127"),
-        ("143", "kill -TERM $$"),
-    ] {
-        let output = tino_command()
-            .args(["-e", code, "--", "/bin/sh", "-c", script])
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn remapping_only_zero_needs_no_shared_memory() {
+    for codes in [&["-e0"][..], &["-e0", "--remap-exit=0"]] {
+        let mut command = tino_command();
+        restrict(
+            &mut command,
+            [
+                SYSCALL,
+                eq(libc::SYS_mmap as u32, 0, 3),
+                arg(3),
+                eq((libc::MAP_SHARED | libc::MAP_ANONYMOUS) as u32, 0, 1),
+                DENY,
+                ALLOW,
+            ],
+        );
+        let output = command
+            .args(codes)
+            .args(["--", "/bin/sh", "-c", "exit 37"])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{script}: {output:?}");
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
+fn remap_exit_only_zeroes_matching_service_statuses() {
+    for (codes, script, expected) in [
+        (&["-e1"][..], "exit 1", 0),
+        (&["-e0", "-e3"], "exit 3", 0),
+        (&["-e3", "-e0"], "exit 5", 5),
+        (&["-e126"], "exit 126", 0),
+        (&["-e127"], "exit 127", 0),
+        (&["-e143"], "kill -TERM $$", 0),
+        (&["-e255"], "exit 255", 0),
+    ] {
+        let output = tino_command()
+            .args(codes)
+            .args(["--", "/bin/sh", "-c", script])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{script}: {output:?}");
         assert!(output.stderr.is_empty(), "{script}: {output:?}");
     }
 }
 
 #[test]
-fn expand_env_interpolates_child_arguments_without_shell() {
+fn expand_env_preserves_child_argument_boundaries() {
     let output = tino_command()
         .args([
             "--expand-env",
             "--",
-            "/bin/echo",
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\0' "$@""#,
+            "sh",
             "-port=${SERVICE_PORT:-8900}",
             "${SERVICE_NAME}",
+            "${SERVICE_PORT}",
+            "--",
+            "",
         ])
         .env_remove("SERVICE_PORT")
-        .env("SERVICE_NAME", "collector")
+        .env("SERVICE_NAME", "collector * $HOME")
         .output()
-        .expect("failed to run tino expand-env test");
-
-    assert!(
-        output.status.success(),
-        "expand-env scenario failed: {:?}\nstderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "-port=8900 collector\n"
-    );
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"-port=8900\0collector * $HOME\0\0--\0\0");
 }
 
 #[test]
@@ -2595,45 +2709,61 @@ fn expand_env_points_to_the_invalid_argument_without_echoing_its_contents() {
 }
 
 #[test]
-fn expand_env_rejects_empty_program_name() {
-    let missing = format!("__TINO_TEST_MISSING_PROGRAM_{}__", std::process::id());
-    let output = tino_command()
-        .args(["--expand-env", "--"])
-        .arg(format!("${{{missing}}}"))
-        .env_remove(&missing)
-        .output()
-        .expect("failed to run tino empty-program expand-env test");
+fn expand_env_rejects_non_utf8_values_as_invalid_arguments() {
+    use std::os::unix::ffi::OsStrExt;
 
-    assert!(
-        !output.status.success(),
-        "expected empty expanded program to fail"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("command program cannot be empty"),
-        "expected empty-program error\n{stderr}"
-    );
+    for explain in [false, true] {
+        let output = tino_command()
+            .args(explain.then_some("--explain"))
+            .args([
+                "--expand-env",
+                "--",
+                "/bin/echo",
+                "${SERVICE_NAME:-fallback}",
+            ])
+            .env(
+                "SERVICE_NAME",
+                std::ffi::OsStr::from_bytes(b"private-marker\xff"),
+            )
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("argv[1]"), "{stderr}");
+        assert!(
+            stderr.contains("'SERVICE_NAME' is not valid UTF-8"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("private-marker"), "{stderr}");
+    }
 }
 
 #[test]
-fn explain_rejects_empty_program_name() {
-    let missing = format!("__TINO_TEST_MISSING_PROGRAM_{}__", std::process::id());
-    let output = tino_command()
-        .args(["--expand-env", "--explain", "--"])
-        .arg(format!("${{{missing}}}"))
-        .env_remove(&missing)
-        .output()
-        .expect("failed to run tino empty-program explain test");
+fn empty_program_stops_expansion_before_later_arguments() {
+    use std::os::unix::ffi::OsStrExt;
 
-    assert!(
-        !output.status.success(),
-        "expected explain to reject empty expanded program"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("command program cannot be empty"),
-        "expected empty-program error\n{stderr}"
-    );
+    for explain in [false, true] {
+        for extra in [None, Some("${TINO_LATER}")] {
+            let output = tino_command()
+                .args(explain.then_some("--explain"))
+                .args(["--expand-env", "--", "${TINO_MISSING_PROGRAM}"])
+                .args(extra)
+                .env_remove("TINO_MISSING_PROGRAM")
+                .env("TINO_LATER", std::ffi::OsStr::from_bytes(b"\xff"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("command program cannot be empty"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("TINO_LATER"), "{stderr}");
+        }
+    }
 }
 
 #[test]
@@ -2676,7 +2806,7 @@ fn print_config_emits_line_based_config_without_running_child() {
 
 #[test]
 fn print_config_rejects_missing_write_allow_path() {
-    let missing = unique_temp_dir("tino-missing-print-config");
+    let missing = unique_temp_dir("tino-missing-print-config").join("服务日志");
     let missing = missing
         .to_str()
         .expect("missing print-config path must be UTF-8");
@@ -2696,9 +2826,10 @@ fn print_config_rejects_missing_write_allow_path() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--write-allow directory")
-            && stderr.contains(missing)
-            && stderr.contains(&std::io::Error::from_raw_os_error(libc::ENOENT).to_string()),
+        stderr.contains(&format!(
+            "--write-allow directory '{}'",
+            missing.escape_debug()
+        )) && stderr.contains(&std::io::Error::from_raw_os_error(libc::ENOENT).to_string()),
         "expected write-allow validation error\n{stderr}"
     );
 }
@@ -2750,13 +2881,30 @@ fn print_config_validates_runtime_options() {
 }
 
 #[test]
+fn explain_lists_only_effective_exit_mappings() {
+    assert_explain_lines(tino_command().args(["-e0", "-e0"]), &["remap_exit: []"]);
+    assert_explain_lines(
+        tino_command().args(["-e143", "-e0", "-e3", "--remap-exit=143"]),
+        &["remap_exit: [3, 143]"],
+    );
+}
+
+#[test]
+fn explain_lists_each_default_stop_signal_once() {
+    for extra in [None, Some("term"), Some("SIGINT"), Some("3")] {
+        let mut command = tino_command();
+        if let Some(signal) = extra {
+            command.args(["--stop-signal", signal]);
+        }
+        assert_explain_lines(&mut command, &["stop_signals: [SIGTERM, SIGINT, SIGQUIT]"]);
+    }
+}
+
+#[test]
 fn explain_reports_effective_configuration() {
     let root = unique_temp_dir("tino-explain");
-    let allowed_dir = root.join("allowed");
+    let allowed_dir = root.join("服务 日志");
     std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
-    let canonical_allowed = allowed_dir
-        .canonicalize()
-        .expect("canonicalize allowed dir");
 
     let output = tino_command()
         .args([
@@ -2790,7 +2938,7 @@ fn explain_reports_effective_configuration() {
     assert!(
         stdout
             .lines()
-            .any(|line| line == "additional_stop_signal: SIGUSR1")
+            .any(|line| line == "stop_signals: [SIGTERM, SIGINT, SIGQUIT, SIGUSR1]")
     );
     assert!(
         stdout.contains("mode: explain"),
@@ -2830,7 +2978,7 @@ fn explain_reports_effective_configuration() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(&canonical_allowed.display().to_string()),
+        stdout.contains(&quoted_canonical_path(&allowed_dir)),
         "missing canonical allowlist path\n{stdout}"
     );
 
@@ -2838,54 +2986,144 @@ fn explain_reports_effective_configuration() {
 }
 
 #[test]
-fn explain_reports_tini_environment_defaults() {
-    let output = tino_command()
-        .arg("--explain")
-        .env_clear()
-        .env("TINI_SUBREAPER", "")
-        .env("TINI_KILL_PROCESS_GROUP", "0")
-        .env("TINI_VERBOSITY", "3")
-        .output()
-        .expect("run tino with only tini variables");
-
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for expected in [
-        "subreaper: true",
-        "subreaper.source: env:TINI_SUBREAPER",
-        "pgroup_kill: true",
-        "pgroup_kill.source: env:TINI_KILL_PROCESS_GROUP",
-        "verbosity: 3",
-        "verbosity.source: env:TINI_VERBOSITY",
+fn warn_on_reap_takes_precedence_over_subreaper_defaults() {
+    for (name, value) in [
+        ("TINO_SUBREAPER", "yes"),
+        ("TINO_SUBREAPER", "invalid"),
+        ("TINI_SUBREAPER", "0"),
     ] {
-        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        let output = tino_command()
+            .args(["-w", "--explain"])
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let preview = String::from_utf8_lossy(&output.stdout);
+        assert!(preview.contains("subreaper: true"), "{preview}");
+        assert!(
+            preview.contains("subreaper.source: --warn-on-reap"),
+            "{preview}"
+        );
+        assert!(!preview.contains(name), "{preview}");
+    }
+}
+
+fn assert_explain_lines(command: &mut Command, expected: &[&str]) {
+    let output = command.arg("--explain").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for &expected in expected {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "missing {expected:?}\n{stdout}"
+        );
     }
 }
 
 #[test]
+fn explain_reports_tini_environment_defaults() {
+    assert_explain_lines(
+        tino_command()
+            .env("TINI_SUBREAPER", "")
+            .env("TINI_KILL_PROCESS_GROUP", "0")
+            .env("TINI_VERBOSITY", "3"),
+        &[
+            "subreaper: true",
+            "subreaper.source: env:TINI_SUBREAPER",
+            "pgroup_kill: true",
+            "pgroup_kill.source: env:TINI_KILL_PROCESS_GROUP",
+            "verbosity: 3",
+            "verbosity.source: env:TINI_VERBOSITY",
+        ],
+    );
+}
+
+#[test]
 fn explain_prefers_tino_environment_per_setting() {
+    assert_explain_lines(
+        tino_command()
+            .env("TINI_SUBREAPER", "1")
+            .env("TINI_KILL_PROCESS_GROUP", "false")
+            .env("TINI_VERBOSITY", "3")
+            .env("TINO_SUBREAPER", "false")
+            .env("TINO_VERBOSITY", "0"),
+        &[
+            "subreaper: false",
+            "subreaper.source: env:TINO_SUBREAPER",
+            "pgroup_kill: true",
+            "pgroup_kill.source: env:TINI_KILL_PROCESS_GROUP",
+            "verbosity: 0",
+            "verbosity.source: env:TINO_VERBOSITY",
+        ],
+    );
+}
+
+#[test]
+fn invalid_tino_defaults_warn_without_falling_back_to_tini() {
+    use std::os::unix::ffi::OsStrExt;
+
+    assert_explain_lines(
+        tino_command()
+            .env("TINI_SUBREAPER", "1")
+            .env("TINI_KILL_PROCESS_GROUP", "1")
+            .env("TINI_VERBOSITY", "3")
+            .env("TINO_SUBREAPER", "maybe")
+            .env(
+                "TINO_KILL_PROCESS_GROUP",
+                std::ffi::OsStr::from_bytes(b"1\xff"),
+            )
+            .env("TINO_VERBOSITY", "noise"),
+        &[
+            "subreaper: false",
+            "subreaper.source: default",
+            "pgroup_kill: false",
+            "pgroup_kill.source: default",
+            "verbosity: 0",
+            "verbosity.source: default",
+            "- invalid boolean env default: TINO_SUBREAPER=maybe",
+            r"- invalid boolean env default: TINO_KILL_PROCESS_GROUP=1\xff",
+            "- invalid TINO_VERBOSITY=noise: expected 0-3",
+        ],
+    );
+}
+
+#[test]
+fn explain_reports_configured_sources_when_flags_override_environment() {
+    assert_explain_lines(
+        tino_command()
+            .arg("-sgv")
+            .env("TINO_SUBREAPER", "false")
+            .env("TINO_KILL_PROCESS_GROUP", "0")
+            .env("TINO_VERBOSITY", "3"),
+        &[
+            "subreaper: true",
+            "subreaper.source: configured",
+            "pgroup_kill: true",
+            "pgroup_kill.source: configured",
+            "verbosity: 1",
+            "verbosity.source: configured",
+        ],
+    );
+}
+
+#[test]
+fn debug_log_reports_effective_environment_defaults() {
     let output = tino_command()
-        .arg("--explain")
-        .env_clear()
-        .env("TINI_SUBREAPER", "1")
-        .env("TINI_KILL_PROCESS_GROUP", "false")
-        .env("TINI_VERBOSITY", "3")
+        .args(["--", "/bin/true"])
         .env("TINO_SUBREAPER", "false")
-        .env("TINO_VERBOSITY", "0")
+        .env("TINI_KILL_PROCESS_GROUP", "0")
+        .env("TINO_VERBOSITY", "3")
         .output()
         .unwrap();
 
     assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8(output.stderr).unwrap();
     for expected in [
-        "subreaper: false",
-        "subreaper.source: env:TINO_SUBREAPER",
-        "pgroup_kill: true",
-        "pgroup_kill.source: env:TINI_KILL_PROCESS_GROUP",
-        "verbosity: 0",
-        "verbosity.source: env:TINO_VERBOSITY",
+        "DEBUG tino: subreaper disabled via TINO_SUBREAPER",
+        "DEBUG tino: process group kill enabled via TINI_KILL_PROCESS_GROUP",
+        "DEBUG tino: verbosity sourced from TINO_VERBOSITY: 3",
     ] {
-        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert!(stderr.lines().any(|line| line == expected), "{stderr}");
     }
 }
 
@@ -2914,17 +3152,20 @@ fn explain_reports_write_preset_expansion() {
     );
 }
 
-fn one_free_fd(command: &mut Command) {
+fn limit_spare_fds(command: &mut Command, spare: libc::rlim_t) {
     use std::os::unix::process::CommandExt;
 
-    // SAFETY: change only the child's descriptor limit before exec.
+    let max_fds = 3 + spare; // stdin, stdout, stderr
+    let limit = libc::rlimit {
+        rlim_cur: max_fds,
+        rlim_max: max_fds,
+    };
+    // The budget excludes terminal job control. Redirecting stdio alone
+    // still lets tino open the test runner's controlling terminal via /dev/tty.
+    // SAFETY: both calls affect only the forked child before exec.
     unsafe {
-        command.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 4, // standard streams and one spare descriptor
-                rlim_max: 4,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == -1 {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 || libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -2938,7 +3179,7 @@ fn verbose_exit_status_is_logged_with_one_spare_fd() {
 
     let (reader, writer) = UnixStream::pair().unwrap();
     let mut command = tino_command();
-    one_free_fd(&mut command);
+    limit_spare_fds(&mut command, 1);
     let status = command
         .args(["-v", "--", "/bin/sh", "-c", "exit 42"])
         .stderr(OwnedFd::from(writer))
@@ -2948,6 +3189,39 @@ fn verbose_exit_status_is_logged_with_one_spare_fd() {
     assert_eq!(status.code(), Some(42));
     let log = std::io::read_to_string(reader).unwrap();
     assert!(log.contains("exiting with 42"), "{log:?}");
+}
+
+#[test]
+fn nonblocking_terminal_with_one_spare_fd() {
+    use std::os::fd::AsRawFd;
+
+    let (master, slave) = common::open_pty();
+    // SAFETY: this test exclusively owns the fresh terminal pair.
+    assert_eq!(
+        unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let run = |args: &[&str]| {
+        let mut command = tino_command();
+        limit_spare_fds(&mut command, 1);
+        command
+            .args(args)
+            .stderr(slave.try_clone().unwrap())
+            .status()
+            .unwrap()
+            .code()
+    };
+    assert_eq!(run(&["--bad-option"]), Some(2));
+    if landlock_available(&["--write-restrict", "--write-no-dev"]) {
+        assert_eq!(
+            run(&["--write-restrict", "--write-no-dev", "--", "/bin/true"]),
+            Some(0)
+        );
+    }
+    drop(slave);
+    // Linux returns EIO after the last slave closes.
+    let mut lines = BufReader::new(master).lines().map_while(Result::ok);
+    assert!(lines.any(|line| line.contains("--bad-option")));
 }
 
 #[test]
@@ -2961,7 +3235,7 @@ fn landlock_needs_only_one_free_descriptor_for_the_ruleset() {
     let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
     let check = |dir: &str, options: &[&str], expected| {
         let mut command = tino_command();
-        one_free_fd(&mut command);
+        limit_spare_fds(&mut command, 1);
         let output = command
             .args(options)
             .args(["--", "/bin/sh", "-c", r#"mkdir "$1" || exit 42"#, "probe"])
@@ -2979,10 +3253,10 @@ fn landlock_needs_only_one_free_descriptor_for_the_ruleset() {
 }
 
 #[test]
-fn explain_requires_a_pinned_explicit_path_match() {
-    let explain = |args: &[&str]| {
+fn explain_requires_a_validated_explicit_path_match() {
+    let explain = |spare, args: &[&str]| {
         let mut command = tino_command();
-        one_free_fd(&mut command);
+        limit_spare_fds(&mut command, spare);
         command
             .env("PATH", "/bin")
             .arg("--explain")
@@ -2991,15 +3265,156 @@ fn explain_requires_a_pinned_explicit_path_match() {
             .unwrap()
     };
 
-    let missing = explain(&["--exec-allow", "/tmp", "--exec-allow", "true"]);
+    let missing = explain(1, &["--exec-allow", "/tmp", "--exec-allow", "true"]);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
 
-    let existing = explain(&["--exec-allow", "true", "--", "/bin/true"]);
+    let missing = explain(1, &["--exec-allow", "/dev/null/cmd", "--", "/dev/null/cmd"]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+
+    // A single slot pins the main executable but cannot inspect its interpreter.
+    let args = ["--exec-allow", "true", "--", "/bin/true"];
+    let incomplete = explain(1, &args);
+    assert_eq!(incomplete.status.code(), Some(1), "{incomplete:?}");
+    assert!(incomplete.stdout.is_empty());
+
+    let loader = native_elf_interpreter_range(&std::fs::read("/bin/true").unwrap()).is_some();
+    let existing = explain(2 + libc::rlim_t::from(loader), &args);
     assert!(existing.status.success(), "{existing:?}");
-    let executable = std::fs::canonicalize("/bin/true").unwrap();
-    let expected = format!("exec_restrict.allow_paths: [{executable:?}]");
-    let stdout = String::from_utf8_lossy(&existing.stdout);
-    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    assert_exec_paths(&existing.stdout, &["/bin/true".as_ref()]);
+}
+
+#[test]
+fn expand_env_resolves_the_program_once_for_preview_and_launch() {
+    let root = unique_temp_dir("tino-expanded-program");
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
+    let program = root.join("服务 ${LITERAL}");
+    write_exec_fixture(&program, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n");
+
+    let run = |explain: bool| {
+        tino_command()
+            .env("PROGRAM", &program)
+            .env("LITERAL", "unexpected")
+            .args(explain.then_some("--explain"))
+            .arg("--expand-env")
+            .args(EXEC_POLICY)
+            .args(["--", "${PROGRAM}", "$${LITERAL}"])
+            .output()
+            .unwrap()
+    };
+    let preview = run(true);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_exec_paths(&preview.stdout, &[&program, "/bin/true".as_ref()]);
+    let stdout = str::from_utf8(&preview.stdout).unwrap();
+    let original = r#"command.original: ["${PROGRAM}", "$${LITERAL}"]"#;
+    let effective = format!(r#"command.effective: [{program:?}, "${{LITERAL}}"]"#);
+    for expected in [original, &effective] {
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    }
+
+    if landlock_available(EXEC_POLICY) {
+        let output = run(false);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"${LITERAL}\n");
+    }
+}
+
+#[test]
+fn explain_opens_explicit_main_command_once() {
+    // After inspecting the program and its optional loader, reuse the reader's
+    // descriptor for the directory, even when it appears first on the CLI.
+    let program = "/bin/true";
+    let loader = native_elf_interpreter_range(&std::fs::read(program).unwrap()).is_some();
+    let mut command = tino_command();
+    limit_spare_fds(&mut command, 2 + libc::rlim_t::from(loader));
+    let output = command
+        .env("TINO_TEST_PROGRAM", program)
+        .args(["--explain", "--expand-env", "--exec-allow", "/tmp"])
+        .args(["--exec-allow", program])
+        .args(["--", "${TINO_TEST_PROGRAM}"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_exec_paths(&output.stdout, &[program.as_ref(), "/tmp".as_ref()]);
+}
+
+fn assert_exec_paths(stdout: &[u8], expected: &[&std::path::Path]) {
+    let paths = exec_paths(stdout);
+    for entry in expected {
+        assert!(paths.contains(&quoted_canonical_path(entry)), "{paths}");
+    }
+}
+
+#[test]
+fn shared_exec_interpreter_needs_only_one_pinned_descriptor() {
+    let root = unique_temp_dir("tino-shared-exec");
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
+    let first = root.join("first");
+    let second = root.join("second");
+    for script in [&first, &second] {
+        write_exec_fixture(script, "#!/bin/true\n");
+    }
+
+    // Two scripts, one interpreter, its optional loader and one reader.
+    let loader = native_elf_interpreter_range(&std::fs::read("/bin/true").unwrap()).is_some();
+    let descriptors = 4 + libc::rlim_t::from(loader);
+    for preview in [true, false] {
+        if !preview && !landlock_available(EXEC_POLICY) {
+            break;
+        }
+        let mut command = tino_command();
+        if preview {
+            command.arg("--explain");
+        }
+        // Supervision also owns a signalfd.
+        limit_spare_fds(&mut command, descriptors + libc::rlim_t::from(!preview));
+        let output = command
+            .arg("--exec-allow")
+            .arg(&first)
+            .arg("--exec-allow")
+            .arg(&second)
+            .arg("--")
+            .arg(&first)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "preview={preview}: {output:?}");
+        if preview {
+            assert_exec_paths(&output.stdout, &[&first, &second, "/bin/true".as_ref()]);
+        }
+    }
+}
+
+#[test]
+fn explain_escapes_canonical_paths_once_in_each_allowlist() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let root = unique_temp_dir("tino-explain-路径");
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
+    let target = root.join(std::ffi::OsStr::from_bytes(b"quote\"-\xff-\n"));
+    std::fs::create_dir(&target).unwrap();
+    let link = root.join("link");
+    symlink(&target, &link).unwrap();
+
+    let mut command = tino_command();
+    command.arg("--explain");
+    for option in ["--write-allow", "--exec-allow", "--device-ioctl-allow"] {
+        command.arg(option).arg(&link).arg(option).arg(&root);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let root = root.canonicalize().unwrap();
+    let root = root.to_str().unwrap().escape_debug();
+    for key in [
+        "write_restrict.allow_dirs",
+        "exec_restrict.allow_paths",
+        "device_ioctl_restrict.allow_paths",
+    ] {
+        let expected = format!(r#"{key}: ["{root}", "{root}/quote\"-\xff-\n"]"#);
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    }
 }
 
 #[test]
@@ -3014,10 +3429,11 @@ fn explain_opens_repeated_allow_directory_once() {
     ] {
         let mut command = tino_command();
         if option == "--write-allow" {
-            command.arg("--write-no-dev");
+            // Extra separators and "." still name the same directory.
+            command.args(["--write-no-dev", "--write-allow", "/./"]);
         }
         command.args(["--explain", option, "/", option, "/"]);
-        one_free_fd(&mut command);
+        limit_spare_fds(&mut command, 1);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -3111,7 +3527,7 @@ fn explain_distinguishes_an_explicit_dev_rule_from_the_default() {
         if disable_default {
             command.arg("--write-no-dev");
         }
-        one_free_fd(&mut command);
+        limit_spare_fds(&mut command, 1);
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3179,17 +3595,7 @@ fn explain_reports_exec_restrictions() {
         stdout.contains("exec_restrict.enabled: true"),
         "missing exec restriction status\n{stdout}"
     );
-    let allowed = stdout
-        .lines()
-        .find(|line| line.starts_with("exec_restrict.allow_paths:"))
-        .expect("missing execution allowlist");
-    for path in ["/bin/sh", "/bin/true"] {
-        let canonical = std::fs::canonicalize(path).unwrap();
-        assert!(
-            allowed.contains(&format!("{canonical:?}")),
-            "{path}: {allowed}"
-        );
-    }
+    assert_exec_paths(&output.stdout, &["/bin/sh".as_ref(), "/bin/true".as_ref()]);
 }
 
 #[test]
@@ -3264,180 +3670,81 @@ fn explain_can_preview_a_missing_command() {
     assert!(!stdout.contains("command.present:"), "{stdout}");
 }
 
+fn assert_exec_failure(program: impl AsRef<std::ffi::OsStr>, code: i32, diagnostic: &str) {
+    for policy in [
+        &[][..],
+        &["--restrict-warn-only", "--exec-allow", "/bin/sh"],
+    ] {
+        for remap in [&[][..], &["-e", "126", "-e", "127"]] {
+            let output = tino_command()
+                .args(policy)
+                .args(remap)
+                .arg("--")
+                .arg(&program)
+                .output()
+                .unwrap();
+            let stderr = str::from_utf8(&output.stderr).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{policy:?} {remap:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(diagnostic),
+                "{policy:?} {remap:?}: {stderr}"
+            );
+            assert!(!stderr.contains('\u{1b}'), "{stderr}");
+        }
+    }
+}
+
 #[test]
 fn exec_failure_reports_missing_binary_reason() {
-    let output = tino_command()
-        .args(["-e", "127", "--", "/definitely/missing/tino-test-binary"])
-        .output()
-        .expect("failed to run tino missing-binary test");
+    assert_exec_failure(
+        "/definitely/missing/tino-test-binary",
+        127,
+        "command or interpreter not found",
+    );
+}
 
-    assert!(
-        !output.status.success(),
-        "expected missing binary execution to fail"
-    );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("file not found; check the path or PATH lookup"),
-        "expected friendly ENOENT hint\n{stderr}"
-    );
+#[test]
+fn missing_script_interpreter_preserves_launch_failure_status() {
+    let script = unique_temp_dir("tino-missing-interpreter");
+    write_exec_fixture(&script, "#!/definitely/missing/tino-interpreter\n");
+    let _cleanup = std::mem::DropGuard::new(&script, |path| std::fs::remove_file(path).unwrap());
+    assert_exec_failure(&script, 127, "command or interpreter not found");
 }
 
 #[test]
 fn exec_failure_escapes_control_bytes_in_program_name() {
-    let output = tino_command()
-        .args(["--", "/definitely/missing/tino-\u{1b}[31m"])
-        .output()
-        .expect("failed to run tino escaped exec-failure test");
-
-    assert!(
-        !output.status.success(),
-        "expected missing binary execution to fail"
-    );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(r"\x1b"),
-        "expected escaped control byte in exec failure\n{stderr}"
-    );
-    assert!(
-        !stderr.contains('\u{1b}'),
-        "exec failure must not emit raw terminal control bytes\n{stderr}"
-    );
+    assert_exec_failure("/definitely/missing/服务-\u{1b}[31m", 127, r"服务-\x1b[31m");
 }
 
 #[test]
 fn exec_failure_escapes_quotes_in_program_name() {
-    let output = tino_command()
-        .args(["--", r#"/definitely/missing/tino-'quote""#])
-        .output()
-        .expect("failed to run tino quote-escaped exec-failure test");
-
-    assert!(
-        !output.status.success(),
-        "expected missing binary execution to fail"
+    assert_exec_failure(
+        r#"/definitely/missing/tino-'quote""#,
+        127,
+        r#"tino-\'quote\""#,
     );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(r#"tino-\'quote\""#),
-        "expected quoted program name to be escaped\n{stderr}"
-    );
-}
-
-#[test]
-fn exec_failure_with_exec_restriction_reports_missing_binary_reason() {
-    let output = tino_command()
-        .args([
-            "--restrict-warn-only",
-            "--exec-allow",
-            "/bin/sh",
-            "--",
-            "/definitely/missing/tino-test-binary",
-        ])
-        .output()
-        .expect("failed to run tino missing-binary exec-restrict test");
-
-    assert!(
-        !output.status.success(),
-        "expected missing binary execution to fail"
-    );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("file not found; check the path or PATH lookup"),
-        "expected friendly ENOENT hint under exec restriction\n{stderr}"
-    );
-}
-
-#[test]
-fn exec_failure_with_exec_restriction_reports_not_directory_reason() {
-    let root = unique_temp_dir("tino-exec-restrict-not-dir");
-    std::fs::create_dir_all(&root).expect("create exec-restrict not-dir root");
-    let file = root.join("file");
-    std::fs::write(&file, b"not a directory").expect("write not-dir path component");
-    let command = file.join("child");
-
-    let output = tino_command()
-        .args(["--restrict-warn-only", "--exec-allow", "/bin/sh", "--"])
-        .arg(command.to_str().expect("not-dir command path utf-8"))
-        .output()
-        .expect("failed to run tino not-directory exec-restrict test");
-
-    assert!(
-        !output.status.success(),
-        "expected not-directory execution to fail"
-    );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("a path component is not a directory"),
-        "expected friendly ENOTDIR hint under exec restriction\n{stderr}"
-    );
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn exec_failure_reports_non_executable_reason() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = unique_temp_dir("tino-exec-failure");
-    std::fs::create_dir_all(&root).expect("create exec failure root");
-    let script = root.join("non-executable.sh");
-    std::fs::write(&script, "#!/bin/sh\necho should-not-run\n").expect("write non executable file");
-    let mut perms = std::fs::metadata(&script)
-        .expect("stat non executable file")
-        .permissions();
-    perms.set_mode(0o644);
-    std::fs::set_permissions(&script, perms).expect("chmod non executable file");
-
-    let output = tino_command()
-        .args(["-e", "126", "--"])
-        .arg(&script)
-        .output()
-        .expect("failed to run tino non-executable test");
-
-    assert!(
-        !output.status.success(),
-        "expected non-executable child to fail"
-    );
-    assert_eq!(output.status.code(), Some(126));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("permission denied or file is not executable"),
-        "expected friendly EACCES hint\n{stderr}"
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
+    let script = unique_temp_dir("tino-non-executable");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    let _cleanup = std::mem::DropGuard::new(&script, |path| std::fs::remove_file(path).unwrap());
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_exec_failure(&script, 126, "permission denied or file is not executable");
 }
 
 #[test]
 fn exec_failure_reports_not_directory_as_command_not_found() {
-    let root = unique_temp_dir("tino-exec-not-dir");
-    std::fs::create_dir_all(&root).expect("create exec not-dir root");
-    let file = root.join("file");
-    std::fs::write(&file, b"not a directory").expect("write not-dir path component");
-    let command = file.join("child");
-
-    let output = tino_command()
-        .arg("--")
-        .arg(command.to_str().expect("not-dir command path utf-8"))
-        .output()
-        .expect("failed to run tino not-directory exec test");
-
-    assert!(
-        !output.status.success(),
-        "expected not-directory execution to fail"
+    assert_exec_failure(
+        "/bin/true/child",
+        127,
+        "a path component is not a directory",
     );
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("a path component is not a directory"),
-        "expected friendly ENOTDIR hint\n{stderr}"
-    );
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -3573,6 +3880,66 @@ fn signal_forwarding_escalates_after_grace_without_process_group() {
 }
 
 #[test]
+fn denied_sigkill_is_not_reported_as_sent() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    for (options, service, target) in [
+        (
+            &[][..],
+            r#"trap '' TERM; kill -TERM "$PPID"; read gate; exit 42"#,
+            "PID",
+        ),
+        (
+            &["-s", "-g"],
+            "trap '' TERM; exec 3<&0; read gate <&3 & exit 42",
+            "PGID",
+        ),
+    ] {
+        let mut command = tino_command();
+        restrict(
+            &mut command,
+            [
+                SYSCALL,
+                eq(libc::SYS_kill as u32, 0, 3),
+                arg(1),
+                eq(libc::SIGKILL as u32, 0, 1),
+                DENY,
+                ALLOW,
+            ],
+        );
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut child = command
+            .args(options)
+            .args(["-v", "-t0", "--", "/bin/sh", "-c", service])
+            .stdin(Stdio::piped())
+            .stderr(OwnedFd::from(writer))
+            .spawn()
+            .unwrap();
+        drop(command);
+        // Release the service or its worker only after the failed signal attempt.
+        let mut log = String::new();
+        for line in BufReader::new(reader).lines() {
+            let line = line.unwrap();
+            if line.starts_with("WARN tino:") {
+                drop(child.stdin.take());
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(42), "{log}");
+        assert!(
+            log.contains(&format!("failed to send SIGKILL to {target} ")),
+            "{log}"
+        );
+        assert!(log.contains("sigkill_sent=false"), "{log}");
+        assert!(!log.contains("sending SIGKILL"), "{log}");
+    }
+}
+
+#[test]
 fn spontaneous_sigkill_is_not_reported_as_supervisor_escalation() {
     for verbose in [false, true] {
         let mut cmd = tino_command();
@@ -3692,43 +4059,36 @@ fn warn_on_reap_emits_warning() {
 }
 
 #[test]
-fn pgroup_kill_escalates_after_grace() {
-    let mut child = tino_command()
-        .stdout(Stdio::piped())
-        .args([
-            "-g",
-            "-t",
-            "50",
-            "--",
-            "sh",
-            "-c",
-            "trap '' TERM; printf 'ready\\n'; while true; do sleep 1; done",
-        ])
-        .spawn()
-        .expect("failed to spawn tino pgroup test");
-
-    let mut stdout = BufReader::new(child.stdout.take().expect("pgroup test stdout"));
-    let mut ready = String::new();
-    stdout
-        .read_line(&mut ready)
-        .expect("read readiness marker for pgroup test");
-    assert_eq!(ready.trim_end(), "ready", "unexpected readiness marker");
-    drop(stdout);
-    // SAFETY: child.id() is the live child PID returned by std::process::Child.
-    let rc = unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
-    assert_eq!(
-        rc,
-        0,
-        "failed to send SIGTERM: {}",
-        std::io::Error::last_os_error()
-    );
-
-    let status = child.wait().expect("failed to wait on tino pgroup test");
-    assert_eq!(
-        status.code(),
-        Some(137),
-        "expected escalation to SIGKILL reflected in exit code"
-    );
+fn pgroup_kill_escalates_once_and_reaps_workers() {
+    let service = r#"
+        trap '' TERM
+        for n in 1 2 3 4; do
+            sleep 3 &
+            echo "$!"
+        done
+        kill -TERM "$PPID"
+        wait
+    "#;
+    for grace in ["0", "50"] {
+        let output = tino_command()
+            .args([
+                "-s", "-g", "-v", "-t", grace, "--", "/bin/sh", "-ec", service,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(137), "{output:?}");
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(log.matches("sending SIGKILL").count(), 1, "{log}");
+        assert!(log.contains("sigkill_sent=true"), "{log}");
+        let workers = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(workers.lines().count(), 4, "{log}");
+        for pid in workers.lines() {
+            assert!(
+                !process_exists(pid.parse().unwrap()),
+                "worker {pid} remains\n{log}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3811,46 +4171,38 @@ fn landlock_allows_writes_within_allowlist() {
 }
 
 #[test]
-fn write_allow_enables_write_restriction() {
+fn repeated_write_allow_grants_both_directories_but_not_their_parent() {
     if !landlock_available(&["--write-restrict"]) {
         return;
     }
 
     let root = unique_temp_dir("tino-write-allow-enables");
-    let allowed_dir = root.join("allowed");
-    let outside_dir = root.join("outside");
-    std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
-    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
+    let logs = root.join("logs");
+    let data = root.join("data");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::create_dir(&data).unwrap();
 
     let status = tino_command()
+        .current_dir(&root)
+        .arg("--write-allow")
+        .arg(&logs)
+        .arg("--write-allow")
+        .arg(&data)
         .args([
-            "--write-allow",
-            allowed_dir.to_str().expect("allowed dir utf-8"),
             "--",
-            "sh",
-            "-c",
-            r#"set -e; echo ok > "$ALLOWED/ok"; if (echo denied > "$OUTSIDE/deny") 2>/dev/null; then exit 0; else exit 13; fi"#,
+            "/bin/sh",
+            "-ec",
+            "echo ok > logs/ok; echo ok > data/ok; (echo denied > deny) 2>/dev/null || exit 13",
         ])
-        .env("ALLOWED", &allowed_dir)
-        .env("OUTSIDE", &outside_dir)
         .status()
         .expect("run tino write-allow auto restriction test");
 
-    assert_eq!(
-        status.code(),
-        Some(13),
-        "expected --write-allow alone to restrict other writes"
-    );
-    assert!(
-        allowed_dir.join("ok").exists(),
-        "expected allowlisted file to be created"
-    );
-    assert!(
-        !outside_dir.join("deny").exists(),
-        "expected file outside allowlist to be denied"
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(status.code(), Some(13));
+    assert!(logs.join("ok").exists());
+    assert!(data.join("ok").exists());
+    assert!(!root.join("deny").exists());
 }
 
 #[test]
@@ -3859,8 +4211,10 @@ fn write_preset_tmp_allows_writes_in_tmp() {
         return;
     }
 
-    let root = unique_temp_dir("tino-write-preset-tmp");
-    std::fs::create_dir_all(&root).expect("create tmp preset root");
+    // The preset grants /tmp and /var/tmp regardless of the runner's TMPDIR.
+    let root = std::path::Path::new("/tmp").join(unique_name("tino-write-preset-tmp"));
+    std::fs::create_dir(&root).expect("create tmp preset root");
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
 
     let status = tino_command()
         .args([
@@ -3883,8 +4237,6 @@ fn write_preset_tmp_allows_writes_in_tmp() {
         root.join("ok").exists(),
         "expected tmp preset file to be created"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -4033,6 +4385,42 @@ fn landlock_exec_restrict_auto_allows_env_shebang_command() {
 }
 
 #[test]
+fn explicit_exec_names_validate_the_same_interpreters_as_paths() {
+    let root = unique_temp_dir("tino-explicit-exec");
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
+    let script = root.join("runner");
+    write_exec_fixture(&script, "#!/usr/bin/env missing-runtime\n");
+    let wrapper = root.join("wrapper");
+    write_exec_fixture(&wrapper, "#!/usr/bin/env runner\n");
+    write_exec_fixture(&root.join("again"), "#!/usr/bin/env again\n");
+
+    for path in [
+        std::env::join_paths([&root]).unwrap(),
+        std::env::join_paths([&root, &root]).unwrap(),
+    ] {
+        for (program, expected) in [
+            (script.as_os_str(), "missing-runtime"),
+            ("runner".as_ref(), "missing-runtime"),
+            (wrapper.as_os_str(), "missing-runtime"),
+            ("again".as_ref(), "unresolved executable dependency"),
+        ] {
+            let output = tino_command()
+                .env("PATH", &path)
+                .args(["--explain", "--exec-allow"])
+                .arg(program)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{program:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn landlock_exec_restrict_preserves_path_fallbacks() {
     if !landlock_available(EXEC_POLICY) {
         return;
@@ -4041,19 +4429,11 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
     let first = root.join("first");
     let second = root.join("second");
     std::fs::create_dir_all(&first).expect("create first PATH directory");
+    let _cleanup = std::mem::DropGuard::new(&root, |path| std::fs::remove_dir_all(path).unwrap());
     std::fs::create_dir_all(&second).expect("create second PATH directory");
     let broken = first.join("probe");
-    let working = second.join("probe");
-    std::fs::write(
-        &broken,
-        format!("#!{}\n", root.join("missing-interpreter").display()),
-    )
-    .expect("write broken PATH candidate");
-    std::fs::write(&working, "#!/bin/sh\nexit 37\n").expect("write working PATH candidate");
-    for file in [&broken, &working] {
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod candidate");
-    }
+    write_exec_fixture(&broken, "#!./missing-interpreter\n");
+    write_exec_fixture(&second.join("probe"), "#!/bin/sh\nexit 37\n");
     let path = std::env::join_paths([&first, &second]).expect("build PATH");
     for args in [
         vec!["--", "probe"],
@@ -4061,6 +4441,7 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
         vec!["--exec-allow", "probe", "--", "/usr/bin/env", "probe"],
     ] {
         let output = tino_command()
+            .current_dir(&root)
             .env("PATH", &path)
             .args(&args)
             .output()
@@ -4072,6 +4453,22 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    // Empty PATH entries name the current directory, even when repeated.
+    let output = tino_command()
+        .current_dir(&first)
+        .env("PATH", format!(":{}:", second.display()))
+        .args(["-vv", "--exec-allow", "probe", "--", "probe"])
+        .output()
+        .expect("run with a repeated PATH directory");
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        log.matches("skip interpreter discovery for PATH candidate")
+            .count(),
+        1,
+        "{log}"
+    );
 
     // Only the owner permission class applies to an unprivileged file owner.
     // Other-user execute bits must not make this unreadable file stop lookup.
@@ -4094,14 +4491,9 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
     }
 
     let script = root.join("env-script");
-    std::fs::write(
-        &script,
-        format!("#!/usr/bin/env -S PATH={} probe\n", path.to_string_lossy()),
-    )
-    .expect("write env PATH script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod env script");
+    write_exec_fixture(&script, "#!/usr/bin/env -S PATH=first:second probe\n");
     let output = tino_command()
+        .current_dir(&root)
         .arg("--exec-allow")
         .arg(&script)
         .arg("--")
@@ -4116,9 +4508,7 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
     );
 
     let unrelated = second.join("unrelated");
-    std::fs::write(&unrelated, "#!/bin/sh\nexit 77\n").expect("write unrelated program");
-    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod unrelated program");
+    write_exec_fixture(&unrelated, "#!/bin/sh\nexit 77\n");
     let output = tino_command()
         .env("PATH", &path)
         .args([
@@ -4138,7 +4528,6 @@ fn landlock_exec_restrict_preserves_path_fallbacks() {
         Some(126),
         "PATH fallback must not allow whole directories"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -4194,7 +4583,7 @@ fn exec_shell_grant_matches_the_launcher_for_plain_and_shebang_scripts() {
     let empty = root.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let program = root.join("probe");
-    let shell = std::fs::canonicalize("/bin/sh").unwrap();
+    let shell = quoted_canonical_path("/bin/sh");
     for (body, declares_shell) in [
         ("exit 0\n", false),
         ("#!\n", false),
@@ -4213,13 +4602,9 @@ fn exec_shell_grant_matches_the_launcher_for_plain_and_shebang_scripts() {
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{output:?}");
-                let stdout = String::from_utf8(output.stdout).unwrap();
-                let paths = stdout
-                    .lines()
-                    .find(|s| s.starts_with("exec_restrict.allow_paths:"))
-                    .unwrap();
+                let paths = exec_paths(&output.stdout);
                 assert_eq!(
-                    paths.contains(shell.to_str().unwrap()),
+                    paths.contains(&shell),
                     explicit || declares_shell || !cfg!(target_env = "musl"),
                     "{main:?}, {body:?}, explicit={explicit}: {paths}"
                 );
@@ -4243,9 +4628,10 @@ fn landlock_exec_restrict_preserves_no_shebang_behavior() {
     assert_landlock_preserves_exec_format(&script, Some(b"no-shebang-ok\n"));
     // A static tino can launch an env linked against another libc.
     let launcher = root.join("launcher");
-    write_exec_fixture(&launcher, &format!("#!/usr/bin/env {}\n", script.display()));
-    let native = Command::new(&launcher).output().unwrap();
+    write_exec_fixture(&launcher, "#!/usr/bin/env ./script\n");
+    let native = Command::new(&launcher).current_dir(&root).output().unwrap();
     let restricted = tino_command()
+        .current_dir(&root)
         .args(EXEC_POLICY)
         .arg("--")
         .arg(&launcher)
@@ -4561,7 +4947,7 @@ fn landlock_abstract_unix_scope_blocks_out_of_domain_connects() {
         unix::net::{SocketAddr, UnixListener},
     };
 
-    let socket_name = unique_abstract_socket_name("tino-abstract-scope");
+    let socket_name = unique_name("tino-abstract-scope");
     let address = SocketAddr::from_abstract_name(&socket_name).expect("abstract socket address");
     let _server = UnixListener::bind_addr(&address).expect("bind out-of-domain listener");
     let connect_script = r#"import socket, sys

@@ -1,11 +1,20 @@
-use crate::diagnostic::escape_str;
-#[cfg(target_os = "linux")]
-use crate::platform::unix::sys::Signal;
+use crate::CliParseError;
 
-pub(crate) struct ParentDeathSignal {
-    pub(crate) name: &'static str,
+/// A validated signal for the managed process to receive if tino dies.
+///
+/// ```
+/// let cli = tino::Cli {
+///     pdeath: Some("term".parse()?),
+///     ..Default::default()
+/// };
+/// assert_eq!(cli.pdeath.unwrap().to_string(), "SIGTERM");
+/// # Ok::<(), tino::CliParseError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParentDeathSignal {
+    name: &'static str,
     #[cfg(target_os = "linux")]
-    pub(crate) number: Signal,
+    pub(crate) number: libc::c_int,
 }
 
 macro_rules! parent_death_signals {
@@ -13,7 +22,7 @@ macro_rules! parent_death_signals {
         &[$(ParentDeathSignal {
             name: stringify!($signal),
             #[cfg(target_os = "linux")]
-            number: Signal::$signal,
+            number: libc::$signal,
         }),+]
     };
 }
@@ -31,29 +40,44 @@ pub(crate) fn strip_sig_prefix(raw: &str) -> &str {
 }
 
 impl ParentDeathSignal {
+    pub(crate) const fn as_str(self) -> &'static str {
+        self.name
+    }
+
     fn short_name(&self) -> &'static str {
         &self.name[3..]
     }
+}
 
-    pub(crate) fn parse(raw: &str) -> Result<&'static Self, String> {
+impl std::fmt::Display for ParentDeathSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl std::str::FromStr for ParentDeathSignal {
+    type Err = CliParseError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("signal name cannot be empty".into());
+            return Err(CliParseError::message("signal name cannot be empty".into()));
         }
         let name = strip_sig_prefix(trimmed);
         PARENT_DEATH_SIGNALS
             .iter()
             .find(|signal| signal.short_name().eq_ignore_ascii_case(name))
+            .copied()
             .ok_or_else(|| {
                 let supported = PARENT_DEATH_SIGNALS
                     .iter()
                     .map(Self::short_name)
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!(
+                CliParseError::message(format!(
                     "invalid signal '{}'; supported values: {supported}",
-                    escape_str(raw)
-                )
+                    raw.escape_debug()
+                ))
             })
     }
 }

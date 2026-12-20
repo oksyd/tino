@@ -10,6 +10,8 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::common::open_pty;
+    use crate::common::seccomp::{ALLOW, DENY, SYSCALL, action, arg, eq, install, load, restrict};
 
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -17,6 +19,30 @@ mod linux {
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    // poll uses a negative timeout, ppoll a null timespec.
+    cfg_select! {
+        any(
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ) => {
+            const POLL_SYSCALL: u32 = libc::SYS_ppoll as u32;
+            const POLL_FOREVER: u32 = 0;
+        }
+        _ => {
+            const POLL_SYSCALL: u32 = libc::SYS_poll as u32;
+            const POLL_FOREVER: u32 = u32::MAX;
+        }
+    }
+
+    const SIGTIMEDWAIT64: u32 = cfg_select! {
+        // libc does not export the time64 syscall number on 32-bit ARM.
+        target_arch = "arm" => 421,
+        all(target_arch = "riscv32", target_env = "musl") => libc::SYS_rt_sigtimedwait_time64 as u32,
+        _ => libc::SYS_rt_sigtimedwait as u32,
+    };
 
     fn wait_with_timeout(child: &mut Child) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -87,10 +113,20 @@ mod linux {
         }
     }
 
+    fn deny_ioctl(command: &mut Command) {
+        restrict(
+            command,
+            [SYSCALL, eq(libc::SYS_ioctl as u32, 0, 1), DENY, ALLOW],
+        );
+    }
+
     fn terminal_diagnostics_under_write_restriction() {
         let (master, slave) = open_pty();
-        let run = |args: &[&str]| {
+        let run = |args: &[&str], no_ioctl: bool| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_tino"));
+            if no_ioctl {
+                deny_ioctl(&mut command);
+            }
             command.args(["--no-config", "--write-restrict", "--write-no-dev"]);
             if std::env::var_os("TINO_TEST_REQUIRE_LANDLOCK").is_none() {
                 command.arg("--restrict-warn-only");
@@ -103,18 +139,26 @@ mod linux {
         };
         // Preparing diagnostics must leave SIGPIPE unblocked across exec.
         assert_eq!(
-            run(&["/bin/sh", "-c", "kill -PIPE $$; exit 42"]),
+            run(&["/bin/sh", "-c", "kill -PIPE $$; exit 42"], false),
             Some(128 + libc::SIGPIPE)
         );
-        assert_eq!(run(&["/tino-command-that-does-not-exist"]), Some(127));
+        for no_ioctl in [false, true] {
+            assert_eq!(
+                run(&["/tino-command-that-does-not-exist"], no_ioctl),
+                Some(127)
+            );
+        }
         drop(slave);
         // The PTY master returns EIO after the last slave closes.
         let log = BufReader::new(master)
             .lines()
             .map_while(Result::ok)
             .collect::<Vec<_>>();
-        assert!(
-            log.iter().any(|line| line.contains("file not found")),
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.contains("command or interpreter not found"))
+                .count(),
+            2,
             "{log:?}"
         );
     }
@@ -124,10 +168,18 @@ mod linux {
         Pipe,
         Socket,
         PausedTerminal,
+        PausedTerminalNoIoctl,
     }
 
+    const BLOCKED_STDERR: [StderrSink; 4] = [
+        StderrSink::Pipe,
+        StderrSink::Socket,
+        StderrSink::PausedTerminal,
+        StderrSink::PausedTerminalNoIoctl,
+    ];
+
     fn blocked_stderr(sink: StderrSink) -> (OwnedFd, OwnedFd, libc::c_int) {
-        if let StderrSink::PausedTerminal = sink {
+        if let StderrSink::PausedTerminal | StderrSink::PausedTerminalNoIoctl = sink {
             let (master, slave) = open_pty();
             assert_eq!(unsafe { libc::tcflow(slave.as_raw_fd(), libc::TCOOFF) }, 0);
             let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
@@ -181,7 +233,11 @@ mod linux {
 
     fn run_with_full_stderr(args: &[&str], expected: i32, send_term: bool, sink: StderrSink) {
         let (reader, writer, original_flags) = blocked_stderr(sink);
-        let mut supervisor = Command::new(env!("CARGO_BIN_EXE_tino"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tino"));
+        if matches!(sink, StderrSink::PausedTerminalNoIoctl) {
+            deny_ioctl(&mut command);
+        }
+        let mut supervisor = command
             .arg("--no-config")
             .args(args)
             .process_group(0)
@@ -267,11 +323,7 @@ mod linux {
 
     fn full_stderr_does_not_postpone_shutdown() {
         let exe = std::env::current_exe().unwrap();
-        for sink in [
-            StderrSink::Pipe,
-            StderrSink::Socket,
-            StderrSink::PausedTerminal,
-        ] {
+        for sink in BLOCKED_STDERR {
             for verbosity in ["-v", "-vv"] {
                 run_with_full_stderr(
                     &[
@@ -291,11 +343,7 @@ mod linux {
     }
 
     fn failures_preserve_status_with_full_stderr() {
-        for sink in [
-            StderrSink::Pipe,
-            StderrSink::Socket,
-            StderrSink::PausedTerminal,
-        ] {
+        for sink in BLOCKED_STDERR {
             let cases: &[(&[&str], i32)] = &[
                 (&["--unknown-option"], 2),
                 (&[], 2),
@@ -443,12 +491,13 @@ mod linux {
     }
 
     fn diagnostics_preserve_status_with_file_size_limit() {
+        let exe = std::env::current_exe().unwrap();
         let cases: &[(&[&str], i32, bool)] = &[
             (&["--", "/tino-command-that-does-not-exist"], 127, false),
             (&["--", "/"], 126, false),
             // Ordinary writes by the managed program retain their SIGXFSZ behavior.
             (
-                &["--", "/bin/sh", "-c", "printf x >&2"],
+                &["--", exe.to_str().unwrap(), "sigxfsz-write"],
                 128 + libc::SIGXFSZ,
                 false,
             ),
@@ -480,7 +529,7 @@ mod linux {
             );
         }
 
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(exe);
         command
             .arg("file-size-pending-probe")
             .env("TINO_SUBREAPER", "invalid");
@@ -531,13 +580,9 @@ mod linux {
 
     fn external_sigxfsz_is_forwarded() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tino"))
-            .args([
-                "--no-config",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo ready; exec sleep 5",
-            ])
+            .args(["--no-config", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("sigxfsz-wait")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -568,73 +613,21 @@ mod linux {
 
     fn subreaper_query_failure_probe(initial: libc::c_int) {
         const QUERY_MARKER: libc::c_ulong = 0x7165_7072;
-        const LOW_WORD: u32 = if cfg!(target_endian = "little") { 0 } else { 4 };
-        // Permit marked test queries to inspect the real state, while rejecting
-        // the library's query. prctl ignores this extra argument for PR_GET.
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 5,
-                k: libc::SYS_prctl as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 16 + LOW_WORD,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 3,
-                k: libc::PR_GET_CHILD_SUBREAPER as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 32 + LOW_WORD,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: QUERY_MARKER as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        // SAFETY: this isolated probe owns its process state; the filter and
-        // query output remain valid throughout their respective calls.
+        // Let the probe read back the true state using a marked PR_GET.
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, initial), 0);
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
         }
+        install(&mut [
+            SYSCALL,
+            eq(libc::SYS_prctl as u32, 0, 5),
+            arg(0),
+            eq(libc::PR_GET_CHILD_SUBREAPER as u32, 0, 3),
+            arg(2),
+            eq(QUERY_MARKER as u32, 1, 0),
+            DENY,
+            ALLOW,
+        ])
+        .unwrap();
         let cli = tino::Cli::try_parse_from(["tino", "-s", "--", "/bin/true"]).unwrap();
         let error = tino::run(cli).expect_err("unknown subreaper state must prevent mutation");
         assert_eq!(error.to_string(), "capture child subreaper state");
@@ -655,16 +648,28 @@ mod linux {
         assert_eq!(restored, initial);
     }
 
-    fn library_reports_subreaper_restore_failure() {
-        for mode in ["restore", "supervision", "already-enabled"] {
+    fn library_reports_subreaper_write_failures() {
+        for mode in [
+            "enable",
+            "restore",
+            "supervision",
+            "already-enabled",
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            "fork",
+        ] {
             let mut probe = Command::new(std::env::current_exe().unwrap())
-                .args(["subreaper-restore-failure-probe", mode])
+                .args(["subreaper-write-failure-probe", mode])
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
             let status = wait_with_timeout(&mut probe);
             let log = std::io::read_to_string(probe.stderr.take().unwrap()).unwrap();
             assert!(status.success(), "{mode}: {log}");
+            assert_eq!(
+                log.matches("restore child subreaper state").count(),
+                usize::from(matches!(mode, "fork" | "supervision")),
+                "{mode}: {log}"
+            );
             assert_eq!(
                 log.contains("exiting with 37"),
                 mode == "already-enabled",
@@ -673,7 +678,7 @@ mod linux {
         }
     }
 
-    fn subreaper_restore_failure_probe(mode: &str) {
+    fn subreaper_write_failure_probe(mode: &str) {
         let initial = i32::from(mode == "already-enabled");
         let fail_poll = mode == "supervision";
         let mut before_mask = unsafe { std::mem::zeroed() };
@@ -711,107 +716,35 @@ mod linux {
                 0
             );
         }
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        ))]
-        let poll_number = libc::SYS_ppoll;
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )))]
-        let poll_number = libc::SYS_poll;
-        let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
-        let denied = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
-        // Deny writing the initial value. Restoring zero must report an error;
-        // a host already acting as subreaper needs no write to supervise.
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 5,
-                k: libc::SYS_prctl as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 16 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 6,
-                k: libc::PR_SET_CHILD_SUBREAPER as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 24 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 4,
-                k: initial as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: denied,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: poll_number as u32,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: libc::SYS_ppoll as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: if fail_poll {
-                    denied
-                } else {
-                    libc::SECCOMP_RET_ALLOW
-                },
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
+        // Deny activation or restoration. An existing subreaper needs neither.
+        let deny_enable = mode == "enable" || initial == 1;
+        if mode == "fork" {
+            // Fail after activation but before supervision starts.
+            install(&mut [
+                SYSCALL,
+                #[cfg(target_arch = "x86_64")]
+                eq(libc::SYS_fork as u32, 1, 0),
+                eq(libc::SYS_clone as u32, 0, 1),
+                DENY,
+                ALLOW,
+            ])
+            .unwrap();
         }
+        let poll_failure = action(libc::SECCOMP_RET_ERRNO | libc::EACCES as u32);
+        install(&mut [
+            SYSCALL,
+            eq(libc::SYS_prctl as u32, 0, 5),
+            arg(0),
+            eq(libc::PR_SET_CHILD_SUBREAPER as u32, 0, 6),
+            arg(1),
+            eq(u32::from(deny_enable), 0, 4),
+            DENY,
+            eq(POLL_SYSCALL, 1, 0),
+            eq(libc::SYS_ppoll as u32, 0, 1),
+            if fail_poll { poll_failure } else { ALLOW },
+            ALLOW,
+        ])
+        .unwrap();
         let cli = tino::Cli::try_parse_from([
             "tino",
             "--no-config",
@@ -858,6 +791,13 @@ mod linux {
         }
         assert_eq!(before_action.sa_sigaction, after_action.sa_sigaction);
         assert_eq!(before_action.sa_flags, after_action.sa_flags);
+        if mode == "enable" {
+            assert_eq!(subreaper, 0);
+            let error = result.expect_err("failed activation must prevent service startup");
+            assert_eq!(error.exit_code(), 1);
+            assert_eq!(error.to_string(), "enable child subreaper");
+            return;
+        }
         if initial == 1 {
             assert_eq!(subreaper, 1);
             assert_eq!(result.unwrap(), 37);
@@ -871,10 +811,10 @@ mod linux {
             result
                 .expect_err("incomplete subreaper restoration must be reported")
                 .to_string(),
-            if fail_poll {
-                "poll"
-            } else {
-                "restore child subreaper state"
+            match mode {
+                "fork" => "fork child",
+                "supervision" => "poll",
+                _ => "restore child subreaper state",
             }
         );
     }
@@ -888,81 +828,22 @@ mod linux {
     }
 
     extern "C" fn deny_parent_sigchld_restore() {
-        let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
-        // This hook runs only in the parent after fork. Initial reaping setup
-        // and the child's signal reset remain unrestricted; queries stay legal.
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 7,
-                k: libc::SYS_rt_sigaction as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 16 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 5,
-                k: libc::SIGCHLD as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 24 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 2,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 28 - low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
-        unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
-            {
-                libc::_exit(78);
-            }
+        // After fork only the parent is restricted. Permit queries with a null action.
+        if install(&mut [
+            SYSCALL,
+            eq(libc::SYS_rt_sigaction as u32, 0, 7),
+            arg(0),
+            eq(libc::SIGCHLD as u32, 0, 5),
+            load(24),
+            eq(0, 0, 2),
+            load(28),
+            eq(0, 1, 0),
+            DENY,
+            ALLOW,
+        ])
+        .is_err()
+        {
+            unsafe { libc::_exit(78) }
         }
     }
 
@@ -1135,6 +1016,56 @@ mod linux {
         );
     }
 
+    fn wait_for_zombie(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            if stat.rsplit_once(") ").unwrap().1.starts_with("Z ") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "workload did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn queued_stops_do_not_escalate_after_main_exit() {
+        for (args, stops) in [
+            (&["-t0"][..], &[libc::SIGTERM][..]),
+            (&["-g", "-t5000"], &[libc::SIGQUIT, libc::SIGTERM]),
+        ] {
+            let mut supervisor = Command::new(env!("CARGO_BIN_EXE_tino"))
+                .args(["--no-config", "-v"])
+                .args(args)
+                .args(["--", "/bin/sh", "-c", "echo $$; read gate; exit 42"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = String::new();
+            BufReader::new(supervisor.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            let pid = supervisor.id().cast_signed();
+            // Queue the stops and allow the service to exit before tino handles them.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            let resume = std::mem::DropGuard::new(pid, |pid| unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            });
+            wait_for_job_stop(pid);
+            for &stop in stops {
+                assert_eq!(unsafe { libc::kill(pid, stop) }, 0);
+            }
+            drop(supervisor.stdin.take());
+            wait_for_zombie(ready.trim().parse().unwrap());
+            drop(resume);
+            assert_eq!(wait_with_timeout(&mut supervisor).code(), Some(42));
+            let log = std::io::read_to_string(supervisor.stderr.take().unwrap()).unwrap();
+            assert!(log.contains("sigkill_sent=false"), "{log}");
+            assert!(!log.contains("sending SIGKILL"), "{log}");
+        }
+    }
+
     fn library_handles_signal_discard_failures() {
         for mode in ["drain", "blocked"] {
             let mut supervisor = Command::new(std::env::current_exe().unwrap())
@@ -1151,15 +1082,7 @@ mod linux {
                 wait_for_job_stop(supervisor.id().cast_signed());
                 // Resume only after both CHLD and RT signals are queued. CHLD
                 // is observed first, leaving RT backlog for final restoration.
-                let deadline = Instant::now() + Duration::from_secs(1);
-                loop {
-                    let stat = std::fs::read_to_string(format!("/proc/{main_pid}/stat")).unwrap();
-                    if stat.rsplit_once(") ").unwrap().1.starts_with("Z ") {
-                        break;
-                    }
-                    assert!(Instant::now() < deadline, "workload did not exit");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                wait_for_zombie(main_pid);
                 assert_eq!(
                     unsafe { libc::kill(supervisor.id().cast_signed(), libc::SIGCONT) },
                     0
@@ -1198,112 +1121,31 @@ mod linux {
                 0
             );
         }
-        let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
-        // The supported ARM/ARMv7 builds may use either time ABI. libc does not
-        // export ARM's time64 constant yet; Linux assigns syscall 421 to it.
-        #[cfg(target_arch = "arm")]
-        let timedwait_time64 = 421;
-        #[cfg(all(target_arch = "riscv32", target_env = "musl"))]
-        let timedwait_time64 = libc::SYS_rt_sigtimedwait_time64 as u32;
-        #[cfg(not(any(target_arch = "arm", all(target_arch = "riscv32", target_env = "musl"))))]
-        let timedwait_time64 = libc::SYS_rt_sigtimedwait as u32;
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 7,
-                k: libc::SYS_rt_sigaction as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 16 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 8,
-                k: libc::SIGRTMAX().cast_unsigned(),
-            },
-            // Queries must remain available when spawn resets inherited
-            // caught handlers. Deny only a non-null replacement action.
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 24 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 2,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 28 - low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 4,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: libc::SYS_rt_sigtimedwait as u32,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: timedwait_time64,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: if deny_drain {
-                    libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
-                } else {
-                    libc::SECCOMP_RET_ALLOW
-                },
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
+        install(&mut [
+            SYSCALL,
+            // Permit mask changes but deny queries with a null set.
+            eq(libc::SYS_rt_sigprocmask as u32, 0, 6),
+            load(24),
+            eq(0, 0, 3),
+            load(28),
+            eq(0, 0, 1),
+            DENY,
+            ALLOW,
+            // For SIGRTMAX, permit handler queries but deny replacements.
+            eq(libc::SYS_rt_sigaction as u32, 0, 7),
+            arg(0),
+            eq(libc::SIGRTMAX().cast_unsigned(), 0, 8),
+            load(24),
+            eq(0, 0, 2),
+            load(28),
+            eq(0, 4, 0),
+            DENY,
+            eq(libc::SYS_rt_sigtimedwait as u32, 1, 0),
+            eq(SIGTIMEDWAIT64, 0, 1),
+            if deny_drain { DENY } else { ALLOW },
+            ALLOW,
+        ])
+        .unwrap();
         let exe = std::env::current_exe().unwrap();
         let cli = tino::Cli::try_parse_from([
             "tino",
@@ -1329,8 +1171,11 @@ mod linux {
         let mut mask = unsafe { std::mem::zeroed() };
         let mut pending = unsafe { std::mem::zeroed() };
         unsafe {
+            // Blocking an empty set reads the mask without modifying it.
+            let mut empty = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
             assert_eq!(
-                libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &raw mut mask),
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const empty, &raw mut mask),
                 0
             );
             assert_eq!(libc::sigpending(&raw mut pending), 0);
@@ -1581,6 +1426,10 @@ mod linux {
         start: TtyJobStart,
     ) {
         unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+        let foreground = matches!(
+            start,
+            TtyJobStart::Foreground | TtyJobStart::RedirectedStdin
+        );
         let check_continue = matches!(
             (mode, start),
             (TtyJobMode::SharedGroup, TtyJobStart::Background)
@@ -1602,23 +1451,20 @@ mod linux {
                 .arg("--")
                 .arg(std::env::current_exe().unwrap())
                 .arg("tty-read-workload");
-            if matches!(start, TtyJobStart::ForegroundBeforeRead) {
-                command.arg("wait-for-fg");
-            } else if matches!(start, TtyJobStart::RedirectedStdin) {
+            if matches!(start, TtyJobStart::RedirectedStdin) {
                 command.stdin(Stdio::null()).arg("read-dev-tty");
             } else if check_continue {
                 command.arg("report-continue");
             }
+            if !foreground {
+                command.arg("wait-for-read");
+            }
             command
         };
-        // The workload reports its PID on this socket. For a running background
-        // job it also waits here until the shell has foregrounded the job.
+        // Hold background reads until the peer has execed. Otherwise SIGTTIN
+        // can stop its group mid-spawn while the shell waits for exec.
         let (mut control, workload) = std::os::unix::net::UnixStream::pair().unwrap();
         command.stdout(OwnedFd::from(workload));
-        let foreground = matches!(
-            start,
-            TtyJobStart::Foreground | TtyJobStart::RedirectedStdin
-        );
         let shell_tty = std::fs::File::open("/dev/tty").unwrap();
         unsafe {
             command.pre_exec(move || {
@@ -1641,21 +1487,18 @@ mod linux {
         };
         // A sibling in the original job group models the reader in a shell's
         // `tino ... | cat` pipeline. The shell needs both processes stopped.
-        let mut peer = Command::new(std::env::current_exe().unwrap());
-        peer.arg("tty-foreground-holder").stdin(Stdio::piped());
-        unsafe {
-            peer.pre_exec(move || {
-                if libc::setpgid(0, supervisor_pid) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut peer = peer.spawn().unwrap();
+        let mut peer = Command::new(std::env::current_exe().unwrap())
+            .arg("tty-foreground-holder")
+            .stdin(Stdio::piped())
+            .process_group(supervisor_pid)
+            .spawn()
+            .unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !foreground {
                 if matches!(start, TtyJobStart::Background) {
+                    control.write_all(b"r").unwrap();
                     wait_for_job_stop(supervisor_pid);
+                    wait_for_job_stop(peer.id().cast_signed());
                 }
                 assert_eq!(unsafe { libc::tcgetpgrp(0) }, parent_group);
                 assert_eq!(unsafe { libc::tcsetpgrp(0, supervisor_pid) }, 0);
@@ -1879,32 +1722,25 @@ mod linux {
         ]);
         // Limit the test process to direct SIGTERM delivery. Group SIGKILL
         // remains available to clean up and distinguish a missed stop by status.
-        unsafe {
-            command.pre_exec(|| {
-                let op = |code, jf, k| libc::sock_filter { code, jt: 0, jf, k };
-                let low_word = if cfg!(target_endian = "little") { 0 } else { 4 };
-                let mut filter = [
-                    op(0x20, 0, 0), // load syscall number
-                    op(0x15, 5, libc::SYS_kill as u32),
-                    op(0x20, 0, 24 + low_word), // signal
-                    op(0x15, 3, libc::SIGTERM as u32),
-                    op(0x20, 0, 16 + low_word), // pid
-                    op(0x45, 1, 1 << 31),       // negative PID selects a group
-                    op(0x06, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-                    op(0x06, 0, libc::SECCOMP_RET_ALLOW),
-                ];
-                let program = libc::sock_fprog {
-                    len: filter.len() as u16,
-                    filter: filter.as_mut_ptr(),
-                };
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
-                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == -1
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        restrict(
+            &mut command,
+            [
+                SYSCALL,
+                eq(libc::SYS_kill as u32, 0, 5),
+                arg(1),
+                eq(libc::SIGTERM as u32, 0, 3),
+                arg(0),
+                // A negative PID selects a group.
+                libc::sock_filter {
+                    code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+                    jt: 0,
+                    jf: 1,
+                    k: 1 << 31,
+                },
+                DENY,
+                ALLOW,
+            ],
+        );
         assert_eq!(
             wait_with_timeout(&mut command.spawn().unwrap()).code(),
             Some(128 + libc::SIGTERM)
@@ -1982,6 +1818,38 @@ mod linux {
         assert!(wait_with_timeout(&mut probe).success());
     }
 
+    fn timed_poll_error(errno: i32) -> [libc::sock_filter; 8] {
+        // Allow the initial blocking wait and Rust's three-descriptor startup poll.
+        [
+            SYSCALL,
+            eq(POLL_SYSCALL, 0, 5),
+            arg(1),
+            eq(1, 0, 3),
+            arg(2),
+            eq(POLL_FOREVER, 1, 0),
+            action(libc::SECCOMP_RET_ERRNO | errno.cast_unsigned()),
+            ALLOW,
+        ]
+    }
+
+    fn interrupted_polls_do_not_postpone_shutdown() {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tino"));
+        command.args([
+            "--no-config",
+            "--grace-ms=10",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"trap '' TERM; kill -TERM "$PPID"; exec /bin/sleep 1"#,
+        ]);
+        restrict(&mut command, timed_poll_error(libc::EINTR));
+        let mut child = command.spawn().unwrap();
+        assert_eq!(
+            wait_with_timeout(&mut child).code(),
+            Some(128 + libc::SIGKILL)
+        );
+    }
+
     fn descendant_failure_probe(cleanup: bool) {
         let exe = std::env::current_exe().unwrap();
         let mut unrelated = Command::new(&exe)
@@ -1989,84 +1857,7 @@ mod linux {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        ))]
-        let (poll_number, infinite_timeout) = (libc::SYS_ppoll, 0);
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )))]
-        let (poll_number, infinite_timeout) = (libc::SYS_poll, u32::MAX);
-        let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
-        // Fail only timed supervisor polls. The initial wait must allow the
-        // workload to fork, and its Rust startup polls use three descriptors.
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 5,
-                k: poll_number as u32,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 24 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 3,
-                k: 1,
-            },
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 32 + low_word,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: infinite_timeout,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
+        install(&mut timed_poll_error(libc::EPERM)).unwrap();
         let cli = tino::Cli::try_parse_from([
             "tino",
             "-s",
@@ -2132,65 +1923,15 @@ mod linux {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        ))]
-        let poll_number = libc::SYS_ppoll;
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )))]
-        let poll_number = libc::SYS_poll;
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: poll_number as u32,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: libc::SYS_ppoll as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        // Install only after this isolated Rust process has initialized: its
-        // runtime also uses poll before main to check standard descriptors.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
+        // Install after Rust startup, which can also poll the standard descriptors.
+        install(&mut [
+            SYSCALL,
+            eq(POLL_SYSCALL, 1, 0),
+            eq(libc::SYS_ppoll as u32, 0, 1),
+            DENY,
+            ALLOW,
+        ])
+        .unwrap();
         let mut args = vec!["tino"];
         if group {
             args.push("-g");
@@ -2279,7 +2020,9 @@ mod linux {
         .unwrap();
         expect("status=0");
         expect("prompt");
-        let pipeline = r#"cat | "$TINO" --no-config -g -- sh -c 'echo ready; exec cat'"#;
+        // Some cat implementations buffer terminal input when writing to a pipe.
+        // Send each line immediately so the test only waits for job control.
+        let pipeline = r#"while read -r line; do echo "$line"; done | "$TINO" --no-config -g -- sh -c 'echo ready; exec cat'"#;
         writeln!(master, "{pipeline}").unwrap();
         expect("ready");
         for line in ["first", "second"] {
@@ -2323,30 +2066,6 @@ mod linux {
         writeln!(master, "jobs -p; echo done; exit 0").unwrap();
         expect("done");
         assert!(wait_with_timeout(&mut shell).success());
-    }
-
-    fn open_pty() -> (std::fs::File, std::fs::File) {
-        let mut master = -1;
-        let mut slave = -1;
-        // SAFETY: openpty initializes both descriptors on success.
-        unsafe {
-            assert_eq!(
-                libc::openpty(
-                    &raw mut master,
-                    &raw mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                ),
-                0
-            );
-            assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-            assert_eq!(libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-            (
-                std::fs::File::from_raw_fd(master),
-                std::fs::File::from_raw_fd(slave),
-            )
-        }
     }
 
     fn tty_library_probe(mode: &str) {
@@ -2695,6 +2414,7 @@ mod linux {
         unsafe {
             libc::signal(signal, libc::SIG_IGN);
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::signal(libc::SIGRTMAX(), libc::SIG_IGN);
         }
         println!("{}", std::process::id());
         std::io::stdout().flush().unwrap();
@@ -2712,8 +2432,15 @@ mod linux {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             for _ in 0..256 {
-                // SAFETY: the saved PID is our supervisor; the signal is valid.
-                unsafe { libc::kill(supervisor, signal) };
+                // SAFETY: the supervisor's PID is also its main thread's TID.
+                unsafe {
+                    if cleanup {
+                        // Thread-directed traffic takes priority over process-wide SIGCHLD.
+                        libc::syscall(libc::SYS_tgkill, supervisor, supervisor, signal);
+                    } else {
+                        libc::kill(supervisor, signal);
+                    }
+                }
             }
         }
         loop {
@@ -2828,7 +2555,8 @@ mod linux {
         );
     }
 
-    fn run_flood_probe(library: bool, cleanup: bool) {
+    fn run_flood_probe(library: bool, stop: Option<libc::c_int>) {
+        let cleanup = stop.is_none();
         let exe = std::env::current_exe().unwrap();
         let mut command = if library {
             let mut command = Command::new(&exe);
@@ -2836,14 +2564,15 @@ mod linux {
             command
         } else {
             let mut command = Command::new(env!("CARGO_BIN_EXE_tino"));
-            command
-                .args(["--no-config", "-s", "-g", "--grace-ms", "100", "--"])
-                .arg(&exe)
-                .arg(if cleanup {
-                    "cleanup-flood-workload"
-                } else {
-                    "flood-workload"
-                });
+            command.args(["--no-config", "-s", "-g", "--grace-ms", "100"]);
+            if let Some(signal) = stop.filter(|&sig| sig != libc::SIGTERM) {
+                command.arg("--stop-signal").arg(signal.to_string());
+            }
+            command.arg("--").arg(&exe).arg(if cleanup {
+                "cleanup-flood-workload"
+            } else {
+                "flood-workload"
+            });
             command
         };
         let mut child = command
@@ -2861,8 +2590,8 @@ mod linux {
         assert_eq!(unsafe { libc::kill(supervisor, libc::SIGSTOP) }, 0);
         child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
         std::thread::sleep(Duration::from_millis(80));
-        if !cleanup {
-            assert_eq!(unsafe { libc::kill(supervisor, libc::SIGTERM) }, 0);
+        if let Some(signal) = stop {
+            assert_eq!(unsafe { libc::kill(supervisor, signal) }, 0);
         }
         let start = Instant::now();
         assert_eq!(unsafe { libc::kill(supervisor, libc::SIGCONT) }, 0);
@@ -2898,15 +2627,17 @@ mod linux {
     }
 
     fn signal_flood_does_not_postpone_shutdown() {
-        run_flood_probe(false, false);
+        run_flood_probe(false, Some(libc::SIGTERM));
+        // Lower-numbered real-time notifications take priority on Linux.
+        run_flood_probe(false, Some(libc::SIGRTMAX()));
     }
 
     fn signal_flood_does_not_postpone_descendant_cleanup() {
-        run_flood_probe(false, true);
+        run_flood_probe(false, None);
     }
 
     fn library_restores_signal_state_after_flood() {
-        run_flood_probe(true, false);
+        run_flood_probe(true, Some(libc::SIGTERM));
     }
 
     fn library_restores_sigchld_disposition() {
@@ -2935,14 +2666,12 @@ mod linux {
 
             for fail_before_spawn in [false, true] {
                 let exe = std::env::current_exe().unwrap();
-                let workload = if fail_before_spawn {
-                    "\0"
-                } else if handler == libc::SIG_IGN {
+                let workload = if handler == libc::SIG_IGN {
                     "auto-reap-workload"
                 } else {
                     "waitable-workload"
                 };
-                let cli = tino::Cli::try_parse_from([
+                let mut cli = tino::Cli::try_parse_from([
                     "tino",
                     "--no-config",
                     "--",
@@ -2950,9 +2679,17 @@ mod linux {
                     workload,
                 ])
                 .expect("parse probe command");
+                if fail_before_spawn {
+                    // Opening the directory fails after signal setup and before fork.
+                    cli.write_allow.push("/dev/null".into());
+                }
                 let result = tino::run(cli);
                 if fail_before_spawn {
-                    assert!(result.is_err());
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("--write-allow directory"),
+                        "{error}"
+                    );
                 } else {
                     assert_eq!(result.expect("run with inherited SIGCHLD action"), 23);
                 }
@@ -3119,57 +2856,16 @@ mod linux {
             libc::STDOUT_FILENO
         );
 
-        #[cfg(target_arch = "arm")]
-        let timedwait_time64 = 421;
-        #[cfg(all(target_arch = "riscv32", target_env = "musl"))]
-        let timedwait_time64 = libc::SYS_rt_sigtimedwait_time64 as u32;
-        #[cfg(not(any(target_arch = "arm", all(target_arch = "riscv32", target_env = "musl"))))]
-        let timedwait_time64 = libc::SYS_rt_sigtimedwait as u32;
-        let mut filter = [
-            libc::sock_filter {
-                code: 0x20,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 1,
-                jf: 0,
-                k: libc::SYS_rt_sigtimedwait as u32,
-            },
-            libc::sock_filter {
-                code: 0x15,
-                jt: 0,
-                jf: 1,
-                k: timedwait_time64,
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ERRNO | errno.cast_unsigned(),
-            },
-            libc::sock_filter {
-                code: 0x06,
-                jt: 0,
-                jf: 0,
-                k: libc::SECCOMP_RET_ALLOW,
-            },
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len().try_into().unwrap(),
-            filter: filter.as_mut_ptr(),
-        };
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0
-            );
-        }
+        install(&mut [
+            SYSCALL,
+            eq(libc::SYS_rt_sigtimedwait as u32, 1, 0),
+            eq(SIGTIMEDWAIT64, 0, 1),
+            action(libc::SECCOMP_RET_ERRNO | errno.cast_unsigned()),
+            ALLOW,
+        ])
+        .unwrap();
         let error = tino::run(tino::Cli {
-            explain: true,
+            mode: Some(tino::ControlMode::Explain),
             no_config: true,
             ..Default::default()
         })
@@ -3272,8 +2968,8 @@ mod linux {
                 library_preserves_subreaper_when_state_query_fails,
             ),
             (
-                "library_reports_subreaper_restore_failure",
-                library_reports_subreaper_restore_failure,
+                "library_reports_subreaper_write_failures",
+                library_reports_subreaper_write_failures,
             ),
             (
                 "library_reports_sigchld_restore_failure",
@@ -3282,6 +2978,10 @@ mod linux {
             (
                 "library_preserves_terminal_foreground_ownership",
                 library_preserves_terminal_foreground_ownership,
+            ),
+            (
+                "queued_stops_do_not_escalate_after_main_exit",
+                queued_stops_do_not_escalate_after_main_exit,
             ),
             (
                 "library_handles_signal_discard_failures",
@@ -3302,6 +3002,10 @@ mod linux {
             (
                 "terminal_stop_keeps_orphan_supervisor_responsive",
                 terminal_stop_keeps_orphan_supervisor_responsive,
+            ),
+            (
+                "interrupted_polls_do_not_postpone_shutdown",
+                interrupted_polls_do_not_postpone_shutdown,
             ),
             (
                 "supervision_failure_cleans_up_only_the_managed_child",
@@ -3374,6 +3078,17 @@ mod linux {
                 std::process::exit(23);
             }
             Some("full-stderr-workload") => full_stderr_workload(),
+            Some(mode @ ("sigxfsz-write" | "sigxfsz-wait")) => {
+                // Keep the default SIGXFSZ action without waiting for the host's core collector.
+                assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+                if mode == "sigxfsz-write" {
+                    let _ = std::io::stderr().write_all(b"x");
+                } else {
+                    println!("ready");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                return;
+            }
             Some("help-output-probe") => {
                 assert_ne!(
                     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
@@ -3389,8 +3104,8 @@ mod linux {
                 sigchld_restore_failure_probe();
                 return;
             }
-            Some("subreaper-restore-failure-probe") => {
-                subreaper_restore_failure_probe(&args[1]);
+            Some("subreaper-write-failure-probe") => {
+                subreaper_write_failure_probe(&args[1]);
                 return;
             }
             Some("child-signal-handler-probe") => {
@@ -3489,7 +3204,7 @@ mod linux {
                 println!("{}", std::process::id());
                 std::io::stdout().flush().unwrap();
                 let mut byte = [0];
-                if args.get(1).is_some_and(|arg| arg == "wait-for-fg") {
+                if args.last().is_some_and(|arg| arg == "wait-for-read") {
                     assert_eq!(
                         unsafe { libc::read(libc::STDOUT_FILENO, byte.as_mut_ptr().cast(), 1) },
                         1

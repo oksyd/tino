@@ -1,4 +1,4 @@
-use crate::{Context, Error, Result, bail, cli::Cli, logging};
+use crate::{Context, Error, Result, cli::Cli, diagnostic::escape_bytes, logging};
 use libc::{_exit, PR_GET_CHILD_SUBREAPER, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG};
 use std::{
     env,
@@ -14,9 +14,9 @@ use std::{
 use super::landlock;
 use super::signals;
 use super::sys::{
-    DiagnosticTarget, Errno, ForkResult, Pid, SIGCHLD, SIGPIPE, SigSet, SignalAction, SignalFd,
-    current_process_id, exec_program, fork_process, parent_process_id, process_group_exists,
-    process_group_of, send_process_group_signal, send_process_signal, set_process_group,
+    DiagnosticTarget, Errno, ForkResult, Pid, SigSet, SignalAction, SignalFd, create_process_group,
+    current_process_id, exec_program, fork_process, parent_process_id, process_group_of,
+    send_process_group_signal, send_process_signal,
 };
 
 #[derive(Default)]
@@ -25,18 +25,12 @@ pub(super) struct SubreaperRestore {
 }
 
 impl SubreaperRestore {
-    fn restore() -> Result<()> {
+    pub(super) fn restore(&mut self) -> Result<()> {
         // SAFETY: this guard only undoes its own activation.
-        if unsafe { libc::prctl(PR_SET_CHILD_SUBREAPER, 0) } == -1 {
+        if std::mem::take(&mut self.active)
+            && unsafe { libc::prctl(PR_SET_CHILD_SUBREAPER, 0) } == -1
+        {
             return Err(Errno::last()).context("restore child subreaper state");
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish(mut self) -> Result<()> {
-        if self.active {
-            self.active = false;
-            Self::restore()?;
         }
         Ok(())
     }
@@ -44,20 +38,10 @@ impl SubreaperRestore {
 
 impl Drop for SubreaperRestore {
     fn drop(&mut self) {
-        if self.active
-            && let Err(err) = Self::restore()
-        {
-            logging::warn(format_args!(
-                "restore child subreaper state failed: {err:#}"
-            ));
+        if let Err(err) = self.restore() {
+            logging::warn(format_args!("{err:#}"));
         }
     }
-}
-
-pub(super) fn pdeath_signal(cli: &Cli) -> Result<Option<libc::c_int>> {
-    cli.parent_death_signal()
-        .map(|signal| signal.map(|signal| signal.number as libc::c_int))
-        .map_err(Error::usage)
 }
 
 pub(super) fn configure_parent_prctl(cli: &Cli) -> Result<SubreaperRestore> {
@@ -70,14 +54,7 @@ pub(super) fn configure_parent_prctl(cli: &Cli) -> Result<SubreaperRestore> {
     }
     // SAFETY: enabling the child-subreaper flag affects only this process.
     if unsafe { libc::prctl(PR_SET_CHILD_SUBREAPER, 1) } == -1 {
-        let err = Errno::last();
-        if err != Errno::EPERM {
-            bail!("prctl SUBREAPER: {}", err);
-        }
-        logging::warn(format_args!(
-            "subreaper capability rejected; continuing without subreaper: {err}"
-        ));
-        return Ok(SubreaperRestore::default());
+        return Err(Errno::last()).context("enable child subreaper");
     }
     Ok(SubreaperRestore { active: true })
 }
@@ -105,25 +82,20 @@ fn set_child_pdeath_signal(sig: libc::c_int) -> std::result::Result<(), Errno> {
 
 const MAX_ENV_EXPANSION_DEPTH: usize = 32;
 
-pub(super) fn resolve_command_args(mut args: Vec<String>, expand_env: bool) -> Result<Vec<String>> {
-    if expand_env {
-        for (index, arg) in args.iter_mut().enumerate() {
-            if arg.contains('$') {
-                *arg = expand_command_arg(arg)
-                    .with_context(|| format!("expand environment references in argv[{index}]"))?;
-            }
+pub(super) fn resolve_command_args(args: &mut [String], expand_env: bool) -> Result<()> {
+    for (index, arg) in args.iter_mut().enumerate() {
+        if expand_env && arg.contains('$') {
+            *arg = expand_command_arg(arg)
+                .with_context(|| format!("expand environment references in argv[{index}]"))?;
         }
-    }
-    validate_command_args(&args)?;
-    Ok(args)
-}
-
-fn validate_command_args(args: &[String]) -> Result<()> {
-    if args.first().is_some_and(String::is_empty) {
-        return Err(Error::usage("command program cannot be empty"));
-    }
-    if args.iter().any(|arg| arg.contains('\0')) {
-        return Err(Error::usage("command argument contains embedded NUL byte"));
+        if index == 0 && arg.is_empty() {
+            return Err(Error::usage("command program cannot be empty"));
+        }
+        if arg.contains('\0') {
+            return Err(Error::usage(format!(
+                "argv[{index}] contains embedded NUL byte"
+            )));
+        }
     }
     Ok(())
 }
@@ -144,16 +116,13 @@ fn expand_command_arg_into(mut arg: &str, depth: usize, expanded: &mut String) -
 
     while let Some((literal, tail)) = arg.split_once('$') {
         expanded.push_str(literal);
-        if let Some(rest) = tail.strip_prefix('$') {
-            expanded.push('$');
-            arg = rest;
-        } else if let Some(expression) = tail.strip_prefix('{') {
+        if let Some(expression) = tail.strip_prefix('{') {
             let (body, rest) = split_braced_expression(expression)?;
             expand_braced_env(body, depth + 1, expanded)?;
             arg = rest;
         } else {
             expanded.push('$');
-            arg = tail;
+            arg = tail.strip_prefix('$').unwrap_or(tail);
         }
     }
     expanded.push_str(arg);
@@ -177,7 +146,9 @@ fn expand_braced_env(body: &str, depth: usize, expanded: &mut String) -> Result<
             }
         }
         Err(env::VarError::NotUnicode(_)) => {
-            bail!("environment variable '{name}' contains non-Unicode data")
+            return Err(Error::usage(format!(
+                "environment variable '{name}' is not valid UTF-8"
+            )));
         }
     }
     Ok(())
@@ -197,32 +168,41 @@ fn split_braced_expression(expression: &str) -> Result<(&str, &str)> {
     Err(Error::usage("missing closing '}'"))
 }
 
+fn report_setup_failure(action: &str, errno: Errno) -> ! {
+    std::hint::cold_path();
+    logging::stderr_line(format_args!(
+        "tino: failed to {action} (errno {})",
+        errno.raw()
+    ));
+    // SAFETY: terminate the forked child without running the parent's destructors.
+    unsafe { _exit(1) }
+}
+
 fn report_exec_failure(program: &CString, errno: Errno, terminal: Option<DiagnosticTarget>) -> ! {
     std::hint::cold_path();
-    let hint = match errno {
-        Errno::ENOENT => ": file not found; check the path or PATH lookup",
-        Errno::EACCES => ": permission denied or file is not executable",
-        Errno::ENOEXEC => ": file is not a recognized executable format",
-        Errno::ENOTDIR => ": a path component is not a directory",
-        Errno::E2BIG => ": argument list or environment is too large",
-        _ => "",
-    };
+    let (code, hint) = exec_failure(errno);
     if let Some(stderr) = terminal.or_else(DiagnosticTarget::stderr) {
         stderr.write_line(format_args!(
             "tino: execvp failed for '{}'{} (errno {})",
-            program.as_bytes().escape_ascii(),
+            escape_bytes(program.as_bytes()),
             hint,
             errno.raw()
         ));
     }
     // SAFETY: terminate the forked child without unwinding or running destructors.
-    unsafe { _exit(exec_failure_exit_code(errno)) }
+    unsafe { _exit(code) }
 }
 
-const fn exec_failure_exit_code(errno: Errno) -> libc::c_int {
+const fn exec_failure(errno: Errno) -> (libc::c_int, &'static str) {
     match errno {
-        Errno::ENOENT | Errno::ENOTDIR => 127,
-        _ => 126,
+        Errno::ENOENT => (127, ": command or interpreter not found"),
+        Errno::ENOTDIR => (127, ": a path component is not a directory"),
+        Errno::EACCES => (126, ": permission denied or file is not executable"),
+        Errno::ELOOP => (126, ": too many symbolic links or nested interpreters"),
+        Errno::ENAMETOOLONG => (126, ": path or file name too long"),
+        Errno::ENOEXEC => (126, ": file is not a recognized executable format"),
+        Errno::E2BIG => (126, ": argument list or environment is too large"),
+        _ => (126, ""),
     }
 }
 
@@ -434,12 +414,18 @@ impl Drop for TerminalJob {
     }
 }
 
-// The supervisor checks this flag after reaping. The mapping is shared across
-// fork and discarded in the child on exec, without a handshake or an extra fd.
-pub(super) struct ExecStatus(NonNull<AtomicBool>);
+pub(super) struct ExitRemap {
+    codes: Vec<u8>,
+    // Shared across fork and discarded in the child on exec. The parent reads
+    // it after reaping to distinguish service exits from launch failures.
+    started: NonNull<AtomicBool>,
+}
 
-impl ExecStatus {
-    pub(super) fn new() -> io::Result<Self> {
+impl ExitRemap {
+    pub(super) fn prepare(codes: Vec<u8>) -> io::Result<Option<Self>> {
+        if codes.is_empty() {
+            return Ok(None);
+        }
         let len = size_of::<AtomicBool>();
         // SAFETY: request a fresh, page-aligned mapping shared only across fork.
         let addr = unsafe {
@@ -462,23 +448,32 @@ impl ExecStatus {
         };
         // SAFETY: initialize the new mapping before sharing it with the child.
         unsafe { flag.write(AtomicBool::new(false)) };
-        Ok(Self(flag))
+        Ok(Some(Self {
+            codes,
+            started: flag,
+        }))
     }
 
     fn flag(&self) -> &AtomicBool {
         // SAFETY: the initialized mapping lives for self's lifetime in each process.
-        unsafe { self.0.as_ref() }
+        unsafe { self.started.as_ref() }
     }
 
-    pub(super) fn can_remap(&self) -> bool {
-        self.flag().load(Ordering::Acquire)
+    pub(super) fn apply(&self, code: i32) -> i32 {
+        if self.flag().load(Ordering::Acquire)
+            && u8::try_from(code).is_ok_and(|status| self.codes.contains(&status))
+        {
+            0
+        } else {
+            code
+        }
     }
 }
 
-impl Drop for ExecStatus {
+impl Drop for ExitRemap {
     fn drop(&mut self) {
         // SAFETY: unmap exactly the region owned by this process.
-        unsafe { libc::munmap(self.0.as_ptr().cast(), size_of::<AtomicBool>()) };
+        unsafe { libc::munmap(self.started.as_ptr().cast(), size_of::<AtomicBool>()) };
     }
 }
 
@@ -495,104 +490,76 @@ pub(super) fn spawn_child(
     pgroup_kill: bool,
     terminal: Option<&ControllingTerminal>,
     args: Vec<String>,
-    exec_status: Option<&ExecStatus>,
+    remap: Option<&ExitRemap>,
 ) -> Result<(Pid, SignalFd, Option<io::PipeWriter>)> {
     let argv = args
         .into_iter()
         .map(CString::new)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| Error::usage("command argument contains embedded NUL byte"))?;
-    let program = argv
-        .first()
-        .ok_or_else(|| Error::usage("missing CMD (use --help)"))?;
+    let program = argv.first().ok_or_else(|| Error::usage("missing CMD"))?;
     let gate = terminal
         .map(|_| io::pipe())
         .transpose()
         .context("open terminal launch pipe")?;
-    let mut argv_ptrs = argv.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
-    argv_ptrs.push(std::ptr::null());
+    let argv_ptrs = argv
+        .iter()
+        .map(|arg| arg.as_ptr())
+        .chain([std::ptr::null()])
+        .collect::<Vec<_>>();
     let pdeath = child_signals.pdeath.map(|sig| (sig, current_process_id()));
 
     // SAFETY: the forked child only performs async-signal-safe operations before exec or exit.
-    match unsafe { fork_process()? } {
+    match unsafe { fork_process() }.context("fork child")? {
         ForkResult::Child => {
             // Only the parent reads signalfd. Free its slot before Landlock
             // needs a descriptor for the ruleset, even under a tight fd limit.
             drop(child_signals.supervisor_fd);
+            // Establish the group before exec. Until it exists, the supervisor
+            // can still deliver early signals directly to this blocked child.
+            if pgroup_kill && let Err(errno) = create_process_group() {
+                report_setup_failure("establish child process group", errno);
+            }
             // Match exec's disposition reset before unblocking signals or
             // applying restrictions. A forwarded signal in that window must
             // not execute a library caller's inherited handler in the child.
-            if let Err(errno) = SignalAction::reset_caught_handlers() {
-                logging::stderr_line(format_args!(
-                    "tino: failed to reset child signal handlers (errno {})",
-                    errno.raw()
-                ));
-                unsafe { _exit(1) }
-            }
-            // Rust ignores SIGPIPE in the supervisor. Do not pass that runtime
-            // policy to the managed program; reset it while signals are blocked.
-            if SignalAction::set_default(SIGPIPE).is_err() {
-                logging::stderr_line(format_args!("tino: failed to reset SIGPIPE in child"));
-                unsafe { _exit(1) }
-            }
-            // Linux exec preserves an explicit SIG_IGN. Only the supervisor
-            // needs SIGCHLD at its default disposition to reap the main child.
-            if child_signals.ignore_sigchld
-                && SignalAction::set_ignored_raw(SIGCHLD as libc::c_int).is_err()
-            {
-                logging::stderr_line(format_args!("tino: failed to restore SIGCHLD in child"));
-                unsafe { _exit(1) }
+            if let Err(errno) = SignalAction::reset_child_handlers(child_signals.ignore_sigchld) {
+                report_setup_failure("reset child signal handlers", errno);
             }
             if let Some((sig, expected_parent)) = pdeath {
                 if let Err(errno) = set_child_pdeath_signal(sig) {
-                    logging::stderr_line(format_args!(
-                        "tino: failed to set child parent-death signal (errno {})",
-                        errno.raw()
-                    ));
-                    unsafe { _exit(1) }
+                    report_setup_failure("set child parent-death signal", errno);
                 }
                 // The parent may have exited between fork and PR_SET_PDEATHSIG.
                 if parent_process_id() != expected_parent {
                     let _ = send_process_signal(current_process_id(), sig);
                 }
             }
-            if pgroup_kill {
-                if set_process_group(Pid::from_raw(0), Pid::from_raw(0)).is_ok() {
-                    if let Some(tty) = terminal
-                        && tty.foreground_on_launch
-                    {
-                        let _ = tty.transfer(tty.job_group, current_process_id());
-                    }
-                } else {
-                    logging::stderr_line(format_args!(
-                        "tino: failed to establish child process group"
-                    ));
-                }
+            if pgroup_kill
+                && let Some(tty) = terminal
+                && tty.foreground_on_launch
+            {
+                let _ = tty.transfer(tty.job_group, current_process_id());
             }
             if let Some((reader, writer)) = gate {
                 drop(writer);
                 let mut byte = 0u8;
                 // EOF releases the child once startup interrupts have been handled.
                 while unsafe { libc::read(reader.as_raw_fd(), (&raw mut byte).cast(), 1) } == -1 {
-                    if Errno::last() != Errno::EINTR {
-                        logging::stderr_line(format_args!(
-                            "tino: failed to synchronize terminal launch"
-                        ));
-                        unsafe { _exit(1) }
+                    let errno = Errno::last();
+                    if errno != Errno::EINTR {
+                        report_setup_failure("synchronize terminal launch", errno);
                     }
                 }
             }
-            if child_signals.mask.thread_set_mask().is_err() {
-                logging::stderr_line(format_args!("tino: failed to restore signal mask in child"));
-                unsafe { _exit(1) }
+            if let Err(errno) = child_signals.mask.thread_set_mask() {
+                report_setup_failure("restore signal mask in child", errno);
             }
             // Write restrictions may prevent reopening the terminal later.
             // Keep a separate nonblocking, close-on-exec diagnostic handle.
             let terminal_stderr = landlock_config
-                .filter(|config| {
-                    config.write_requested && unsafe { libc::isatty(libc::STDERR_FILENO) } == 1
-                })
-                .and_then(|_| DiagnosticTarget::stderr());
+                .filter(|config| config.write_requested)
+                .and_then(|_| DiagnosticTarget::prepare_terminal_stderr());
             if let Some(config) = landlock_config
                 && let Err(err) = landlock::apply(config)
             {
@@ -604,12 +571,13 @@ pub(super) fn spawn_child(
             // A signal during exec counts as signal termination of the command.
             // If exec returns, restore startup-error handling before reporting it.
             let mark_exec = |started| {
-                if let Some(status) = exec_status {
-                    status.flag().store(started, Ordering::Release);
+                if let Some(remap) = remap {
+                    remap.flag().store(started, Ordering::Release);
                 }
             };
             mark_exec(true);
-            let Err(err) = exec_program(program, &argv_ptrs);
+            // SAFETY: argv owns every string through exec, and argv_ptrs ends in null.
+            let err = unsafe { exec_program(program, &argv_ptrs) };
             mark_exec(false);
             report_exec_failure(program, err, terminal_stderr)
         }
@@ -633,346 +601,38 @@ fn report_landlock_failure(warn_only: bool, err: landlock::LandlockError<'_>) {
     ));
 }
 
-pub(super) fn manage_process_group(requested: bool, child_pid: Pid) -> bool {
-    if !requested {
-        return false;
-    }
-    match set_process_group(child_pid, child_pid) {
-        Ok(()) => true,
-        // After exec or exit the original group may still contain workers,
-        // even if its leader has since joined another group.
-        Err(Errno::EACCES | Errno::ESRCH) => match process_group_exists(child_pid) {
-            Ok(exists) => exists,
-            Err(err) => {
-                logging::warn(format_args!(
-                    "cannot query child process group (disabling --pgroup-kill): {}",
-                    err
-                ));
-                false
-            }
-        },
-        Err(err) => {
-            logging::warn(format_args!(
-                "cannot manage process group (disabling --pgroup-kill): {}",
-                err
-            ));
-            false
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    use super::super::CHILD_TEST_LOCK;
     use super::*;
-    use std::io;
-    use std::mem::size_of;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    struct PrctlStateGuard {
-        subreaper: libc::c_int,
-        pdeath: libc::c_int,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl PrctlStateGuard {
-        fn capture() -> Self {
-            static PRCTL_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-            let lock = PRCTL_STATE_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .expect("prctl state lock poisoned");
-            let mut subreaper = 0;
-            let mut pdeath = 0;
-            // SAFETY: we pass valid pointers to store the current prctl state.
-            let ret = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut subreaper) };
-            assert_eq!(
-                ret,
-                0,
-                "PR_GET_CHILD_SUBREAPER failed: {}",
-                io::Error::last_os_error()
-            );
-            // SAFETY: pointer references a valid mutable integer on our stack.
-            let ret = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut pdeath) };
-            assert_eq!(
-                ret,
-                0,
-                "PR_GET_PDEATHSIG failed: {}",
-                io::Error::last_os_error()
-            );
-            Self {
-                subreaper,
-                pdeath,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for PrctlStateGuard {
-        fn drop(&mut self) {
-            // SAFETY: we restore the previously captured values; best-effort errors are ignored.
-            unsafe {
-                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, self.subreaper);
-                libc::prctl(libc::PR_SET_PDEATHSIG, self.pdeath);
-            }
-        }
-    }
-
-    fn base_cli() -> Cli {
-        Cli {
-            cmd: vec!["/bin/true".into()],
-            ..Cli::default()
-        }
+    fn parent_death_signal() -> libc::c_int {
+        let mut signal = 0;
+        // SAFETY: the output points to a writable integer for PR_GET_PDEATHSIG.
+        let ret = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut signal) };
+        assert_eq!(ret, 0, "PR_GET_PDEATHSIG: {}", io::Error::last_os_error());
+        signal
     }
 
     #[test]
-    fn pdeath_signal_resolves_without_mutating_parent() {
-        let guard = PrctlStateGuard::capture();
-        let mut cli = base_cli();
-        cli.pdeath = Some("SIGUSR1".into());
-
-        let signal = pdeath_signal(&cli).expect("resolve pdeath signal");
-        assert_eq!(signal, Some(libc::SIGUSR1));
-
-        let mut current = guard.pdeath;
-        // SAFETY: pointer references a valid mutable integer for prctl output.
-        let ret = unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut current) };
-        assert_eq!(
-            ret,
-            0,
-            "PR_GET_PDEATHSIG failed: {}",
-            io::Error::last_os_error()
-        );
-        assert_eq!(current, guard.pdeath);
-    }
-
-    #[test]
-    fn pdeath_signal_rejects_invalid_signal_without_raw_control_bytes() {
-        let mut cli = base_cli();
-        cli.pdeath = Some("\u{1b}[31m".into());
-
-        let err = pdeath_signal(&cli).expect_err("invalid pdeath signal must fail");
-        let message = format!("{err:#}");
-
-        let expected = Cli::try_parse_from(["tino", "--parent-death-signal", "\u{1b}[31m"])
-            .unwrap_err()
-            .to_string();
-        assert_eq!(message, expected);
-        assert_eq!(crate::run(cli).unwrap_err().to_string(), expected);
-        assert!(message.contains(r"\u{1b}"));
-        assert!(!message.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn configure_parent_prctl_handles_subreaper_capability() {
-        let guard = PrctlStateGuard::capture();
-        let mut cli = base_cli();
-        cli.subreaper = true;
-
-        let outcome =
-            configure_parent_prctl(&cli).expect("configure parent prctl with subreaper flag");
-
-        let mut current = guard.subreaper;
-        // SAFETY: pointer references a valid mutable integer for prctl output.
-        let ret = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut current) };
-        assert_eq!(
-            ret,
-            0,
-            "PR_GET_CHILD_SUBREAPER failed: {}",
-            io::Error::last_os_error()
-        );
-        if outcome.active {
-            assert_eq!(current, 1, "subreaper flag expected to be enabled");
-        } else {
-            assert_eq!(
-                current, guard.subreaper,
-                "subreaper state should be unchanged when capability is denied"
-            );
-        }
+    fn configuring_parent_does_not_apply_the_child_death_signal() {
+        let _lock = CHILD_TEST_LOCK.lock().unwrap();
+        let initial = parent_death_signal();
+        let cli = Cli::try_parse_from(["tino", "-s", "-p", "USR1"]).unwrap();
+        let _restore = configure_parent_prctl(&cli).unwrap();
+        assert_eq!(parent_death_signal(), initial);
     }
 
     #[test]
     fn configure_parent_prctl_restores_subreaper_state_on_drop() {
-        let guard = PrctlStateGuard::capture();
-        let mut cli = base_cli();
-        cli.subreaper = true;
-
-        {
-            let outcome =
-                configure_parent_prctl(&cli).expect("configure parent prctl with subreaper flag");
-            if !outcome.active {
-                return;
-            }
-            let mut current = guard.subreaper;
-            // SAFETY: pointer references a valid mutable integer for prctl output.
-            let ret = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut current) };
-            assert_eq!(
-                ret,
-                0,
-                "PR_GET_CHILD_SUBREAPER failed: {}",
-                io::Error::last_os_error()
-            );
-            assert_eq!(current, 1, "subreaper flag expected to be enabled");
-        }
-
-        let mut current = 1;
-        // SAFETY: pointer references a valid mutable integer for prctl output.
-        let ret = unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &raw mut current) };
-        assert_eq!(
-            ret,
-            0,
-            "PR_GET_CHILD_SUBREAPER failed: {}",
-            io::Error::last_os_error()
-        );
-        assert_eq!(
-            current, guard.subreaper,
-            "subreaper state should be restored when the outcome is dropped"
-        );
-    }
-
-    #[test]
-    fn manage_process_group_tracks_workers_after_leader_moves_or_exits() {
-        let _lock = super::super::CHILD_TEST_LOCK.lock().unwrap();
-        let guard = PrctlStateGuard::capture();
-        // SAFETY: the test temporarily enables subreaper mode so the forked
-        // grandchild remains waitable by this process after the leader exits.
-        let ret = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
-        assert_eq!(
-            ret,
-            0,
-            "PR_SET_CHILD_SUBREAPER failed: {}",
-            io::Error::last_os_error()
-        );
-
-        let mut pipe_fds = [0; 2];
-        // SAFETY: pipe_fds points to two valid integers for pipe2 to initialize.
-        let ret = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(ret, 0, "pipe2 failed: {}", io::Error::last_os_error());
-
-        // SAFETY: this test controls both fork branches and only performs
-        // async-signal-safe libc calls before exiting in forked children.
-        let leader = unsafe { libc::fork() };
-        assert_ne!(
-            leader,
-            -1,
-            "fork leader failed: {}",
-            io::Error::last_os_error()
-        );
-        if leader == 0 {
-            // SAFETY: child owns these inherited fds after fork.
-            unsafe {
-                libc::close(pipe_fds[0]);
-                if libc::setpgid(0, 0) == -1 {
-                    libc::_exit(101);
-                }
-                let grandchild = libc::fork();
-                if grandchild == -1 {
-                    libc::_exit(102);
-                }
-                if grandchild == 0 {
-                    libc::close(pipe_fds[1]);
-                    loop {
-                        libc::pause();
-                    }
-                }
-                let bytes = (&raw const grandchild).cast::<libc::c_void>();
-                let written = libc::write(pipe_fds[1], bytes, size_of::<libc::pid_t>());
-                if written == size_of::<libc::pid_t>().cast_signed()
-                    && libc::setpgid(0, libc::getpgid(libc::getppid())) == 0
-                {
-                    libc::execl(
-                        c"/bin/sleep".as_ptr(),
-                        c"sleep".as_ptr(),
-                        c"30".as_ptr(),
-                        std::ptr::null::<libc::c_char>(),
-                    );
-                }
-                libc::_exit(103);
-            }
-        }
-
-        // SAFETY: parent no longer writes to this pipe end.
-        unsafe {
-            libc::close(pipe_fds[1]);
-        }
-
-        let grandchild = read_pid_from_pipe(pipe_fds[0]);
-        // The close-on-exec pipe reaches EOF after the leader has changed groups
-        // and execed. Its worker still belongs to the original group.
-        let mut byte = 0u8;
-        assert_eq!(
-            unsafe { libc::read(pipe_fds[0], (&raw mut byte).cast(), 1) },
-            0
-        );
-        let moved = manage_process_group(true, Pid::from_raw(leader));
-        // SAFETY: the parent owns the read end and the leader is its unreaped child.
-        unsafe {
-            libc::close(pipe_fds[0]);
-            libc::kill(leader, libc::SIGKILL);
-        }
-        let leader_status = wait_for_pid(leader);
-
-        let detected = manage_process_group(true, Pid::from_raw(leader));
-
-        // SAFETY: leader was the process-group id created by the forked child.
-        let _ = unsafe { libc::kill(-leader, libc::SIGKILL) };
-        wait_for_pid(grandchild);
-        drop(guard);
-
-        assert!(libc::WIFSIGNALED(leader_status));
-        assert_eq!(libc::WTERMSIG(leader_status), libc::SIGKILL);
-        assert!(
-            moved,
-            "workers should remain managed after the leader changes groups"
-        );
-        assert!(
-            detected,
-            "process group should remain manageable after the leader exits"
-        );
-    }
-
-    fn read_pid_from_pipe(fd: libc::c_int) -> libc::pid_t {
-        let mut pid: libc::pid_t = 0;
-        let mut read_len = 0usize;
-        while read_len < size_of::<libc::pid_t>() {
-            let offset = read_len;
-            // SAFETY: the destination points inside pid's byte representation.
-            let rc = unsafe {
-                libc::read(
-                    fd,
-                    (&raw mut pid)
-                        .cast::<u8>()
-                        .add(offset)
-                        .cast::<libc::c_void>(),
-                    size_of::<libc::pid_t>() - read_len,
-                )
-            };
-            if rc == -1 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                panic!("read grandchild pid failed: {err}");
-            }
-            assert_ne!(rc, 0, "grandchild pid pipe closed before pid was written");
-            read_len += usize::try_from(rc).expect("positive read size must fit usize");
-        }
-        pid
-    }
-
-    fn wait_for_pid(pid: libc::pid_t) -> libc::c_int {
-        loop {
-            let mut status = 0;
-            // SAFETY: pid is a child or subreaper-adopted descendant created by this test.
-            let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
-            if rc == pid {
-                return status;
-            }
-            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            panic!("waitpid({pid}) failed: {}", io::Error::last_os_error());
-        }
+        let _lock = CHILD_TEST_LOCK.lock().unwrap();
+        let initial = current_child_subreaper_state().unwrap();
+        let cli = Cli::try_parse_from(["tino", "-s"]).unwrap();
+        let restore = configure_parent_prctl(&cli).unwrap();
+        let expected = if std::process::id() == 1 { initial } else { 1 };
+        assert_eq!(current_child_subreaper_state().unwrap(), expected);
+        drop(restore);
+        assert_eq!(current_child_subreaper_state().unwrap(), initial);
     }
 
     #[test]
@@ -1058,7 +718,7 @@ mod tests {
     #[test]
     fn resolve_command_rejects_empty_program_after_expansion() {
         let missing = format!("__TINO_TEST_MISSING_PROGRAM_{}__", std::process::id());
-        let err = resolve_command_args(vec![format!("${{{missing}}}")], true)
+        let err = resolve_command_args(&mut [format!("${{{missing}}}")], true)
             .expect_err("expanded empty command must fail");
 
         assert!(
@@ -1070,29 +730,27 @@ mod tests {
     #[test]
     fn resolve_command_rejects_nul_bytes_in_program_and_arguments() {
         for expand_env in [false, true] {
-            for args in [
+            for mut args in [
                 vec!["/bin/tr\0ue".into()],
                 vec!["/bin/true".into(), "embedded\0argument".into()],
             ] {
-                let err = resolve_command_args(args, expand_env)
+                let err = resolve_command_args(&mut args, expand_env)
                     .expect_err("NUL bytes must fail during shared command validation");
                 assert_eq!(err.exit_code(), 2);
                 assert!(err.to_string().contains("embedded NUL byte"));
             }
-            assert!(
-                resolve_command_args(vec![], expand_env)
-                    .expect("explain may omit a command")
-                    .is_empty()
-            );
+            resolve_command_args(&mut [], expand_env).expect("explain may omit a command");
         }
     }
 
     #[test]
     fn exec_failure_exit_codes_follow_shell_conventions() {
-        assert_eq!(exec_failure_exit_code(Errno::ENOENT), 127);
-        assert_eq!(exec_failure_exit_code(Errno::EACCES), 126);
-        assert_eq!(exec_failure_exit_code(Errno::ENOEXEC), 126);
-        assert_eq!(exec_failure_exit_code(Errno::ENOTDIR), 127);
-        assert_eq!(exec_failure_exit_code(Errno::E2BIG), 126);
+        for errno in [Errno::ENOENT, Errno::ENOTDIR] {
+            assert_eq!(exec_failure(errno).0, 127);
+        }
+        for errno in [Errno::EACCES, Errno::ENOEXEC, Errno::E2BIG] {
+            assert_eq!(exec_failure(errno).0, 126);
+        }
+        assert_eq!(exec_failure(Errno::EIO), (126, ""));
     }
 }

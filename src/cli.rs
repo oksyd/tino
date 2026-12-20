@@ -1,6 +1,6 @@
 use crate::{
     Error,
-    diagnostic::{escape_bytes, escape_os, escape_str},
+    diagnostic::{escape_bytes, escape_os, escape_path},
     signals::ParentDeathSignal,
 };
 use osarg::{Arg, Parser, count_flag, set_flag, standard};
@@ -9,13 +9,18 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+use std::num::NonZeroU16;
 use std::path::Path;
+use std::str::FromStr;
 
 /// Default line-based configuration file read by the `tino` binary.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/tino/tino.conf";
 
-const USAGE: &str = "usage: tino [OPTIONS] [--] CMD [ARGS...]";
 const HELP_TEXT: &str = concat!(
+    "usage: tino [OPTIONS] [--] CMD [ARGS...]\n",
+    "       tino --explain [OPTIONS] [[--] CMD [ARGS...]]\n",
+    "       tino (--print-config | --write-config) [OPTIONS]\n",
+    "       tino --check-config\n\n",
     "Options:\n",
     "  -s, --subreaper                Reap orphaned descendants\n",
     "  -p, --parent-death-signal SIG  Signal child if tino dies\n",
@@ -50,6 +55,7 @@ const HELP_TEXT: &str = concat!(
 );
 
 const VERSION_TEXT: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+const MAX_VERBOSITY: u8 = 3;
 
 /// Named presets for conservative writable directory allowlists.
 ///
@@ -71,14 +77,11 @@ impl WritePreset {
         }
     }
 
-    fn parse(raw: &str) -> Result<Self, String> {
+    fn parse(option: &str, raw: &str) -> Result<Self, String> {
         match raw {
             "tmp" => Ok(Self::Tmp),
             "runtime" => Ok(Self::Runtime),
-            _ => Err(format!(
-                "invalid value for --write-preset: {} (expected tmp or runtime)",
-                escape_str(raw)
-            )),
+            _ => Err(invalid_value(option, raw, "tmp or runtime")),
         }
     }
 }
@@ -94,7 +97,7 @@ impl StopSignal {
     }
 }
 
-impl std::str::FromStr for StopSignal {
+impl FromStr for StopSignal {
     type Err = CliParseError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
@@ -102,14 +105,14 @@ impl std::str::FromStr for StopSignal {
             target_os = "linux" => {
                 crate::platform::unix::parse_stop_signal(raw).map(Self).ok_or_else(|| {
                     CliParseError::message(format!(
-                        "invalid stop signal '{}': expected a forwardable Linux signal name or number",
-                        escape_str(raw)
+                        "invalid signal '{}': expected a forwardable Linux signal name or number",
+                        raw.escape_debug()
                     ))
                 })
             }
             _ => {
                 let _ = raw;
-                Err(CliParseError::message("--stop-signal requires Linux".into()))
+                Err(CliParseError::message("stop signals require Linux".into()))
             }
         }
     }
@@ -145,7 +148,7 @@ pub struct CliParseError {
 }
 
 impl CliParseError {
-    fn message(message: String) -> Self {
+    pub(crate) fn message(message: String) -> Self {
         std::hint::cold_path();
         Self {
             kind: CliParseErrorKind::Message,
@@ -164,7 +167,7 @@ impl CliParseError {
     fn help() -> Self {
         Self {
             kind: CliParseErrorKind::Help,
-            error: Error::msg(format!("{USAGE}\n\n{HELP_TEXT}")),
+            error: Error::msg(HELP_TEXT),
         }
     }
 
@@ -186,32 +189,19 @@ impl CliParseError {
     }
 
     fn print_and_exit(&self) -> ! {
+        let text = match self.kind {
+            CliParseErrorKind::Message | CliParseErrorKind::Config => self.error.exit(),
+            CliParseErrorKind::Help => HELP_TEXT,
+            CliParseErrorKind::Version => VERSION_TEXT,
+        };
         // This path always exits. Failed output must not replace the intended
         // status with SIGXFSZ when a redirected file reaches its size limit.
         #[cfg(all(unix, not(target_os = "linux")))]
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         }
-        match self.kind {
-            CliParseErrorKind::Help | CliParseErrorKind::Version => {
-                if let Err(err) = crate::platform::write_stdout(self.to_string().as_bytes()) {
-                    crate::logging::stderr_line(format_args!("error: {err:#}"));
-                    std::process::exit(1);
-                }
-                std::process::exit(0);
-            }
-            CliParseErrorKind::Message | CliParseErrorKind::Config => {
-                std::hint::cold_path();
-                if self.kind == CliParseErrorKind::Message {
-                    crate::logging::stderr_line(format_args!(
-                        "error: {self}\n\n{USAGE}\nTry 'tino --help' for more information."
-                    ));
-                } else {
-                    crate::logging::stderr_line(format_args!("error: {self}"));
-                }
-                std::process::exit(self.failure_exit_code());
-            }
-        }
+        crate::platform::write_stdout(text.as_bytes()).unwrap_or_else(|err| err.exit());
+        std::process::exit(0);
     }
 }
 
@@ -243,7 +233,7 @@ pub struct Cli {
     /// Enable `PR_SET_CHILD_SUBREAPER` so this init can reap orphaned grandchildren.
     pub subreaper: bool,
     /// Set a parent-death signal via `PR_SET_PDEATHSIG` (e.g. `TERM`, `SIGTERM`).
-    pub pdeath: Option<String>,
+    pub pdeath: Option<ParentDeathSignal>,
     /// Increase log verbosity (-v/--verbose; repeatable).
     pub verbosity: u8,
     /// Emit a warning when reaping secondary child processes.
@@ -268,39 +258,38 @@ pub struct Cli {
     /// Do not automatically allow `/dev` writes (may break TTY/stdout).
     pub write_no_dev: bool,
     /// Allow binding TCP listeners only on these local ports (repeatable; Linux only).
-    pub bind_tcp_allow: Vec<u16>,
+    pub bind_tcp_allow: Vec<NonZeroU16>,
     /// Allow outbound TCP connections only to these remote ports (repeatable; Linux only).
-    pub connect_tcp_allow: Vec<u16>,
+    pub connect_tcp_allow: Vec<NonZeroU16>,
     /// Restrict signal delivery to processes within the same Landlock domain (Linux only).
     pub scope_signals: bool,
     /// Restrict abstract UNIX socket connects to the same Landlock domain (Linux only).
     pub scope_abstract_unix: bool,
-    /// Allow executing files beneath this path when exec restriction is enabled (repeatable).
-    /// Discovered interpreters/loaders are allowed too; they may run other readable code.
+    /// Allow an absolute path or a command name with at least one validated PATH match.
+    /// Discovered interpreters and loaders can also run other readable code.
     pub exec_allow: Vec<String>,
     /// Allow device ioctl operations beneath this path (directory or device node; repeatable).
     pub device_ioctl_allow: Vec<String>,
     /// Expand `${VAR}` and `${VAR:-default}` in child command arguments; `$$` becomes `$`.
     pub expand_env: bool,
-    /// Explain the effective configuration and command, then exit without running the child.
-    pub explain: bool,
-    /// Print line-based configuration for active options, then exit.
-    pub print_config: bool,
-    /// Write line-based configuration for active options to [`DEFAULT_CONFIG_PATH`], then exit.
-    pub write_config: bool,
-    /// Validate the fixed configuration file, then exit.
-    pub check_config: bool,
+    /// Perform one configuration operation, or supervise the command when unset.
+    pub mode: Option<ControlMode>,
     /// Skip the fixed configuration file at [`DEFAULT_CONFIG_PATH`].
     pub no_config: bool,
     /// Child command and trailing arguments.
     pub cmd: Vec<String>,
 }
 
+/// A configuration operation that exits without starting the command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ControlMode {
+pub enum ControlMode {
+    /// Validate the configuration file at [`DEFAULT_CONFIG_PATH`].
     CheckConfig,
+    /// Write the supplied settings to [`DEFAULT_CONFIG_PATH`].
     WriteConfig,
+    /// Print the supplied settings in configuration file format.
     PrintConfig,
+    /// Preview the effective settings and command arguments.
     Explain,
 }
 
@@ -316,39 +305,54 @@ impl ControlMode {
 }
 
 impl Cli {
-    pub(crate) fn control_mode(&self) -> Result<Option<ControlMode>, String> {
-        if self.no_config && self.check_config {
-            return Err("--no-config cannot be used with --check-config".into());
-        }
-
-        let modes = [
-            (self.check_config, ControlMode::CheckConfig),
-            (self.write_config, ControlMode::WriteConfig),
-            (self.print_config, ControlMode::PrintConfig),
-            (self.explain, ControlMode::Explain),
-        ];
-        let mut selected = modes
-            .iter()
-            .filter_map(|&(enabled, mode)| enabled.then_some(mode));
-        let Some(first) = selected.next() else {
-            return Ok(None);
-        };
-        if let Some(second) = selected.next() {
-            return Err(format!(
+    fn select_mode(&mut self, mode: ControlMode) -> Result<(), CliParseError> {
+        if let Some(first) = self.mode
+            && first != mode
+        {
+            return Err(CliParseError::message(format!(
                 "{} cannot be used with {}",
                 first.option(),
-                second.option()
-            ));
+                mode.option()
+            )));
         }
-        if first == ControlMode::CheckConfig
-            && let Some(option) = self.check_config_inline_option()
-        {
-            return Err(format!("--check-config does not accept {option}"));
+        self.mode = Some(mode);
+        Ok(())
+    }
+
+    pub(crate) fn validate_mode(&self) -> Result<(), String> {
+        let Some(mode) = self.mode else {
+            return Ok(());
+        };
+        if mode == ControlMode::CheckConfig {
+            if self.no_config {
+                return Err("--no-config cannot be used with --check-config".into());
+            }
+            if let Some(option) = self.check_config_inline_option() {
+                return Err(format!("--check-config does not accept {option}"));
+            }
         }
-        if first != ControlMode::Explain && !self.cmd.is_empty() {
-            return Err(format!("{} does not accept CMD", first.option()));
+        if mode != ControlMode::Explain && !self.cmd.is_empty() {
+            return Err(format!("{} does not accept CMD", mode.option()));
         }
-        Ok(Some(first))
+        Ok(())
+    }
+
+    pub(crate) fn validate_allow_paths(&self) -> crate::Result<()> {
+        for (key, kind, paths) in [
+            ("write-allow", "DIR", &self.write_allow),
+            ("exec-allow", "PATH", &self.exec_allow),
+            ("device-ioctl-allow", "PATH", &self.device_ioctl_allow),
+        ] {
+            for path in paths {
+                if let Err(reason) = validate_option_value(key, path) {
+                    return Err(Error::usage(format!(
+                        "--{key} {kind} {reason}: '{}'",
+                        path.escape_debug()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_config_inline_option(&self) -> Option<&'static str> {
@@ -408,10 +412,7 @@ impl Cli {
             exec_allow: merge_list(base.exec_allow, cli.exec_allow),
             device_ioctl_allow: merge_list(base.device_ioctl_allow, cli.device_ioctl_allow),
             expand_env: base.expand_env || cli.expand_env,
-            explain: cli.explain,
-            print_config: cli.print_config,
-            write_config: cli.write_config,
-            check_config: cli.check_config,
+            mode: cli.mode,
             no_config: cli.no_config,
             cmd: cli.cmd,
         }
@@ -463,7 +464,113 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
-        Self::parse_args(args)
+        let mut cli = Self::default();
+        let mut argv = args.into_iter().map(Into::into);
+        if argv.next().is_none() {
+            return Err(CliParseError::message("missing argv[0]".to_owned()));
+        }
+        let mut parser = Parser::new(argv);
+        let mut request = None;
+        while let Some(arg) = parser.next().map_err(from_osarg_error)? {
+            if let Some(flag) = standard::classify(arg) {
+                // Finish parsing tino's options, including the rest of a short cluster.
+                request.get_or_insert(flag);
+                continue;
+            }
+
+            match arg {
+                Arg::Short('=') => {
+                    return Err(CliParseError::message(
+                        "short flag does not take a value".into(),
+                    ));
+                }
+                Arg::Short('s') | Arg::Long("subreaper") => set_flag(&mut cli.subreaper),
+                Arg::Short('w') | Arg::Long("warn-on-reap") => set_flag(&mut cli.warn_on_reap),
+                Arg::Short('g') | Arg::Long("pgroup-kill") => set_flag(&mut cli.pgroup_kill),
+                Arg::Long("write-restrict") => set_flag(&mut cli.write_restrict),
+                Arg::Long("restrict-warn-only") => set_flag(&mut cli.restrict_warn_only),
+                Arg::Long("write-no-dev") => set_flag(&mut cli.write_no_dev),
+                Arg::Long("scope-signals") => set_flag(&mut cli.scope_signals),
+                Arg::Long("scope-abstract-unix") => set_flag(&mut cli.scope_abstract_unix),
+                Arg::Long("expand-env") => set_flag(&mut cli.expand_env),
+                Arg::Long("explain") => cli.select_mode(ControlMode::Explain)?,
+                Arg::Long("print-config") => cli.select_mode(ControlMode::PrintConfig)?,
+                Arg::Long("write-config") => cli.select_mode(ControlMode::WriteConfig)?,
+                Arg::Long("check-config") => cli.select_mode(ControlMode::CheckConfig)?,
+                Arg::Long("no-config") => set_flag(&mut cli.no_config),
+                Arg::Short('p') | Arg::Long("parent-death-signal") => {
+                    cli.pdeath = Some(signal_arg(&mut parser, "--parent-death-signal")?);
+                }
+                Arg::Short('v') | Arg::Long("verbose") => count_flag(&mut cli.verbosity),
+                Arg::Short('e') | Arg::Long("remap-exit") => {
+                    cli.remap_exit
+                        .push(number_arg(&mut parser, "--remap-exit", EXIT_RANGE)?);
+                }
+                Arg::Short('t') | Arg::Long("grace-ms") => {
+                    cli.grace_ms = Some(number_arg(&mut parser, "--grace-ms", GRACE_FORMAT)?);
+                }
+                Arg::Long("stop-signal") => {
+                    cli.stop_signal = Some(signal_arg(&mut parser, "--stop-signal")?);
+                }
+                Arg::Long("write-allow") => parser
+                    .push_string(&mut cli.write_allow)
+                    .map_err(|err| option_osarg_error("--write-allow", err))?,
+                Arg::Long("write-preset") => {
+                    let option = "--write-preset";
+                    let raw = option_value(&mut parser, option)?;
+                    cli.write_preset
+                        .push(WritePreset::parse(option, raw).map_err(CliParseError::message)?);
+                }
+                Arg::Long("bind-tcp-allow") => {
+                    cli.bind_tcp_allow.push(number_arg(
+                        &mut parser,
+                        "--bind-tcp-allow",
+                        PORT_RANGE,
+                    )?);
+                }
+                Arg::Long("connect-tcp-allow") => {
+                    cli.connect_tcp_allow.push(number_arg(
+                        &mut parser,
+                        "--connect-tcp-allow",
+                        PORT_RANGE,
+                    )?);
+                }
+                Arg::Long("exec-allow") => parser
+                    .push_string(&mut cli.exec_allow)
+                    .map_err(|err| option_osarg_error("--exec-allow", err))?,
+                Arg::Long("device-ioctl-allow") => parser
+                    .push_string(&mut cli.device_ioctl_allow)
+                    .map_err(|err| option_osarg_error("--device-ioctl-allow", err))?,
+                Arg::Value(_) if request.is_some() => break,
+                Arg::Value(_) => {
+                    let (command, remaining) = parser
+                        .current_value_and_remaining()
+                        .map_err(from_osarg_error)?;
+                    cli.cmd = std::iter::once(command)
+                        .chain(remaining)
+                        .enumerate()
+                        .map(|(index, arg)| {
+                            arg.into_string().map_err(|_| {
+                                CliParseError::message(format!(
+                                    "child argv[{index}] is not valid UTF-8"
+                                ))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    break;
+                }
+                other => return Err(from_osarg_error(other.unexpected())),
+            }
+        }
+
+        if let Some(flag) = request {
+            return Err(match flag {
+                standard::Flag::Help => CliParseError::help(),
+                standard::Flag::Version => CliParseError::version(),
+            });
+        }
+        cli.validate_mode().map_err(CliParseError::message)?;
+        Ok(cli)
     }
 
     /// Tries to parse process-like arguments and merge the fixed config file.
@@ -489,141 +596,26 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
-        let cli = Self::parse_args(args)?;
-        if cli.no_config || cli.print_config || cli.write_config || cli.check_config {
-            return Ok(cli);
+        let cli = Self::try_parse_from(args)?;
+        if !cli.no_config && matches!(cli.mode, None | Some(ControlMode::Explain)) {
+            return Ok(Self::merge_config(load()?, cli));
         }
-        Ok(Self::merge_config(load()?, cli))
-    }
-
-    fn parse_args<I, T>(args: I) -> Result<Self, CliParseError>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<OsString>,
-    {
-        let mut cli = Self::default();
-        let mut argv = args.into_iter().map(Into::into);
-        if argv.next().is_none() {
-            return Err(CliParseError::message("missing argv[0]".to_owned()));
-        }
-        let mut parser = Parser::new(argv);
-        while let Some(arg) = parser.next().map_err(from_osarg_error)? {
-            if let Some(flag) = standard::classify(arg) {
-                // Help and version return before next() can reject an attached value.
-                parser.check_flag().map_err(from_osarg_error)?;
-                return Err(match flag {
-                    standard::Flag::Help => CliParseError::help(),
-                    standard::Flag::Version => CliParseError::version(),
-                });
-            }
-
-            match arg {
-                Arg::Short('s') | Arg::Long("subreaper") => set_flag(&mut cli.subreaper),
-                Arg::Short('w') | Arg::Long("warn-on-reap") => set_flag(&mut cli.warn_on_reap),
-                Arg::Short('g') | Arg::Long("pgroup-kill") => set_flag(&mut cli.pgroup_kill),
-                Arg::Long("write-restrict") => set_flag(&mut cli.write_restrict),
-                Arg::Long("restrict-warn-only") => set_flag(&mut cli.restrict_warn_only),
-                Arg::Long("write-no-dev") => set_flag(&mut cli.write_no_dev),
-                Arg::Long("scope-signals") => set_flag(&mut cli.scope_signals),
-                Arg::Long("scope-abstract-unix") => set_flag(&mut cli.scope_abstract_unix),
-                Arg::Long("expand-env") => set_flag(&mut cli.expand_env),
-                Arg::Long("explain") => set_flag(&mut cli.explain),
-                Arg::Long("print-config") => set_flag(&mut cli.print_config),
-                Arg::Long("write-config") => set_flag(&mut cli.write_config),
-                Arg::Long("check-config") => set_flag(&mut cli.check_config),
-                Arg::Long("no-config") => set_flag(&mut cli.no_config),
-                Arg::Short('p') | Arg::Long("parent-death-signal") => {
-                    let raw = parser
-                        .string()
-                        .map_err(|err| option_osarg_error("--parent-death-signal", err))?;
-                    cli.pdeath = Some(parse_signal(raw).map_err(CliParseError::message)?);
-                }
-                Arg::Short('v') | Arg::Long("verbose") => count_flag(&mut cli.verbosity),
-                Arg::Short('e') | Arg::Long("remap-exit") => parser
-                    .push_parse(&mut cli.remap_exit)
-                    .map_err(|err| option_osarg_error("--remap-exit", err))?,
-                Arg::Short('t') | Arg::Long("grace-ms") => {
-                    cli.grace_ms = Some(
-                        parser
-                            .parse()
-                            .map_err(|err| option_osarg_error("--grace-ms", err))?,
-                    );
-                }
-                Arg::Long("stop-signal") => {
-                    let raw = parser
-                        .string()
-                        .map_err(|err| option_osarg_error("--stop-signal", err))?;
-                    cli.stop_signal = Some(raw.parse()?);
-                }
-                Arg::Long("write-allow") => parser
-                    .push_string(&mut cli.write_allow)
-                    .map_err(|err| option_osarg_error("--write-allow", err))?,
-                Arg::Long("write-preset") => {
-                    let preset = parser
-                        .string()
-                        .map_err(|err| option_osarg_error("--write-preset", err))?;
-                    cli.write_preset
-                        .push(WritePreset::parse(preset).map_err(CliParseError::message)?);
-                }
-                Arg::Long("bind-tcp-allow") => {
-                    cli.bind_tcp_allow
-                        .push(parse_port_value(&mut parser, "--bind-tcp-allow")?);
-                }
-                Arg::Long("connect-tcp-allow") => {
-                    cli.connect_tcp_allow
-                        .push(parse_port_value(&mut parser, "--connect-tcp-allow")?);
-                }
-                Arg::Long("exec-allow") => parser
-                    .push_string(&mut cli.exec_allow)
-                    .map_err(|err| option_osarg_error("--exec-allow", err))?,
-                Arg::Long("device-ioctl-allow") => parser
-                    .push_string(&mut cli.device_ioctl_allow)
-                    .map_err(|err| option_osarg_error("--device-ioctl-allow", err))?,
-                Arg::Value(_) => {
-                    let (command, remaining) = parser
-                        .current_value_and_remaining()
-                        .map_err(from_osarg_error)?;
-                    cli.cmd = std::iter::once(command)
-                        .chain(remaining)
-                        .enumerate()
-                        .map(|(index, arg)| {
-                            arg.into_string().map_err(|_| {
-                                CliParseError::message(format!(
-                                    "child argv[{index}] is not valid UTF-8"
-                                ))
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
-                    break;
-                }
-                other => return Err(from_osarg_error(other.unexpected())),
-            }
-        }
-
-        cli.control_mode().map_err(CliParseError::message)?;
         Ok(cli)
     }
 
     pub(crate) fn resolved_verbosity(&self) -> u8 {
-        self.verbosity.min(3)
+        self.verbosity.min(MAX_VERBOSITY)
     }
 
     pub(crate) fn load_required_config(path: &Path) -> crate::Result<Self> {
         load_config(path, true).map_err(|err| err.error)
     }
 
-    pub(crate) fn parent_death_signal(&self) -> Result<Option<&'static ParentDeathSignal>, String> {
-        self.pdeath
-            .as_deref()
-            .map(ParentDeathSignal::parse)
-            .transpose()
-    }
-
     pub(crate) fn config_text(&self) -> Result<String, String> {
         let mut out = String::new();
         push_config_flag(&mut out, self.subreaper, "subreaper");
-        if let Some(signal) = self.parent_death_signal()? {
-            push_config_value(&mut out, "parent-death-signal", signal.name);
+        if let Some(signal) = self.pdeath {
+            push_config_value(&mut out, "parent-death-signal", signal);
         }
         let verbosity = self.resolved_verbosity();
         if verbosity > 0 {
@@ -647,12 +639,10 @@ impl Cli {
         }
         push_config_flag(&mut out, self.restrict_warn_only, "restrict-warn-only");
         push_config_flag(&mut out, self.write_no_dev, "write-no-dev");
-        for &port in &self.bind_tcp_allow {
-            let port = validate_port("--bind-tcp-allow", port)?;
+        for port in &self.bind_tcp_allow {
             push_config_value(&mut out, "bind-tcp-allow", port);
         }
-        for &port in &self.connect_tcp_allow {
-            let port = validate_port("--connect-tcp-allow", port)?;
+        for port in &self.connect_tcp_allow {
             push_config_value(&mut out, "connect-tcp-allow", port);
         }
         push_config_flag(&mut out, self.scope_signals, "scope-signals");
@@ -737,24 +727,34 @@ fn push_config_paths(out: &mut String, key: &str, paths: &[String]) -> Result<()
 }
 
 fn validate_config_value(key: &str, value: &str) -> Result<(), String> {
-    let problem = if value.is_empty() || value != value.trim() {
-        "cannot be empty or have surrounding whitespace"
-    } else if value.contains(['\n', '\r']) {
-        "cannot contain newlines"
-    } else if value.contains('\0') {
-        "cannot contain NUL bytes"
+    // The line-based file format cannot represent an embedded newline.
+    let result = if value.contains(['\n', '\r']) {
+        Err("cannot contain newlines")
     } else {
-        match key {
-            "write-allow" | "device-ioctl-allow" if !Path::new(value).is_absolute() => {
-                "must be an absolute path"
-            }
-            "exec-allow" if value.contains('/') && !Path::new(value).is_absolute() => {
-                "must be an absolute path when it contains '/'"
-            }
-            _ => return Ok(()),
-        }
+        validate_option_value(key, value)
     };
-    Err(format!("config value for '{key}' {problem}"))
+    result.map_err(|reason| format!("config value for '{key}' {reason}"))
+}
+
+fn validate_option_value(key: &str, value: &str) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return Err("cannot be empty");
+    }
+    if value != value.trim() {
+        return Err("cannot have surrounding whitespace");
+    }
+    if value.contains('\0') {
+        return Err("cannot contain NUL bytes");
+    }
+    match key {
+        "write-allow" | "device-ioctl-allow" if !Path::new(value).is_absolute() => {
+            Err("must be an absolute path")
+        }
+        "exec-allow" if value.contains('/') && !Path::new(value).is_absolute() => {
+            Err("must be an absolute path when it contains '/'")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_config(path: &Path, mut reader: impl BufRead) -> Result<Cli, CliParseError> {
@@ -770,7 +770,8 @@ fn parse_config(path: &Path, mut reader: impl BufRead) -> Result<Cli, CliParseEr
             .map_err(|_| config_error(path, line_no, "config line is not valid UTF-8".into()))?
             .trim();
         if !line.is_empty() && !line.starts_with('#') {
-            apply_config_line(&mut cli, path, line_no, line)?;
+            apply_config_line(&mut cli, line)
+                .map_err(|message| config_error(path, line_no, message))?;
         }
     }
     Ok(cli)
@@ -797,215 +798,127 @@ fn parse_config_content(path: &Path, content: &str) -> Result<Cli, CliParseError
     parse_config(path, content.as_bytes())
 }
 
-fn apply_config_line(
-    cli: &mut Cli,
-    path: &Path,
-    line_no: usize,
-    line: &str,
-) -> Result<(), CliParseError> {
-    let line = line
-        .strip_prefix("--")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(line);
+fn apply_config_line(cli: &mut Cli, line: &str) -> Result<(), String> {
     let end = line
         .find(|ch: char| ch.is_whitespace() || ch == '=')
         .unwrap_or(line.len());
     let (key, tail) = line.split_at(end);
-    let assignment = tail.strip_prefix('=');
-    let value = assignment.unwrap_or(tail).trim();
-    let value = (!value.is_empty()).then_some(value);
+    let key = key.strip_prefix("--").unwrap_or(key);
+    if key.is_empty() {
+        return Err("missing config key (expected KEY [VALUE])".into());
+    }
+    if tail.starts_with('=') {
+        return Err("expected KEY [VALUE], use whitespace instead of '='".into());
+    }
+    let value = tail.trim_start();
+    let flag = || match value {
+        "" => Ok(true),
+        _ => Err(format!("'{key}' does not take a value")),
+    };
+    let required = || -> Result<&str, String> {
+        if value.is_empty() {
+            return Err(format!("'{key}' requires a value"));
+        }
+        validate_config_value(key, value)?;
+        Ok(value)
+    };
+
     match key {
-        "subreaper" => set_config_flag(&mut cli.subreaper, path, line_no, key, value),
-        "parent-death-signal" => {
-            cli.pdeath = Some(
-                parse_signal(config_value(path, line_no, key, value)?)
-                    .map_err(|err| config_error(path, line_no, err))?,
-            );
-            Ok(())
-        }
+        "subreaper" => cli.subreaper = flag()?,
+        "parent-death-signal" => cli.pdeath = Some(parse_signal(key, required()?)?),
         "verbosity" => {
-            cli.verbosity = parse_config_verbosity(path, line_no, key, value)?;
-            Ok(())
+            cli.verbosity = parse_verbosity(required()?)
+                .map_err(|err| format!("invalid value for '{key}': {err}"))?;
         }
-        "warn-on-reap" => set_config_flag(&mut cli.warn_on_reap, path, line_no, key, value),
-        "pgroup-kill" => set_config_flag(&mut cli.pgroup_kill, path, line_no, key, value),
-        "remap-exit" => {
-            cli.remap_exit
-                .push(parse_config_value::<u8>(path, line_no, key, value)?);
-            Ok(())
-        }
-        "grace-ms" => {
-            cli.grace_ms = Some(parse_config_value::<u64>(path, line_no, key, value)?);
-            Ok(())
-        }
-        "stop-signal" => {
-            cli.stop_signal = Some(parse_config_value(path, line_no, key, value)?);
-            Ok(())
-        }
-        "write-restrict" => set_config_flag(&mut cli.write_restrict, path, line_no, key, value),
-        "write-allow" => {
-            cli.write_allow
-                .push(config_value(path, line_no, key, value)?.to_owned());
-            Ok(())
-        }
-        "write-preset" => {
-            let preset = config_value(path, line_no, key, value)?;
-            cli.write_preset
-                .push(WritePreset::parse(preset).map_err(|err| config_error(path, line_no, err))?);
-            Ok(())
-        }
-        "restrict-warn-only" => {
-            set_config_flag(&mut cli.restrict_warn_only, path, line_no, key, value)
-        }
-        "write-no-dev" => set_config_flag(&mut cli.write_no_dev, path, line_no, key, value),
-        "bind-tcp-allow" => {
-            cli.bind_tcp_allow
-                .push(parse_config_port(path, line_no, key, value)?);
-            Ok(())
-        }
+        "warn-on-reap" => cli.warn_on_reap = flag()?,
+        "pgroup-kill" => cli.pgroup_kill = flag()?,
+        "remap-exit" => cli
+            .remap_exit
+            .push(parse_number(key, required()?, EXIT_RANGE)?),
+        "grace-ms" => cli.grace_ms = Some(parse_number(key, required()?, GRACE_FORMAT)?),
+        "stop-signal" => cli.stop_signal = Some(parse_signal(key, required()?)?),
+        "write-restrict" => cli.write_restrict = flag()?,
+        "write-allow" => cli.write_allow.push(required()?.to_owned()),
+        "write-preset" => cli.write_preset.push(WritePreset::parse(key, required()?)?),
+        "restrict-warn-only" => cli.restrict_warn_only = flag()?,
+        "write-no-dev" => cli.write_no_dev = flag()?,
+        "bind-tcp-allow" => cli
+            .bind_tcp_allow
+            .push(parse_number(key, required()?, PORT_RANGE)?),
         "connect-tcp-allow" => {
             cli.connect_tcp_allow
-                .push(parse_config_port(path, line_no, key, value)?);
-            Ok(())
+                .push(parse_number(key, required()?, PORT_RANGE)?)
         }
-        "scope-signals" => set_config_flag(&mut cli.scope_signals, path, line_no, key, value),
-        "scope-abstract-unix" => {
-            set_config_flag(&mut cli.scope_abstract_unix, path, line_no, key, value)
-        }
-        "exec-allow" => {
-            cli.exec_allow
-                .push(config_value(path, line_no, key, value)?.to_owned());
-            Ok(())
-        }
-        "device-ioctl-allow" => {
-            cli.device_ioctl_allow
-                .push(config_value(path, line_no, key, value)?.to_owned());
-            Ok(())
-        }
-        "expand-env" => set_config_flag(&mut cli.expand_env, path, line_no, key, value),
+        "scope-signals" => cli.scope_signals = flag()?,
+        "scope-abstract-unix" => cli.scope_abstract_unix = flag()?,
+        "exec-allow" => cli.exec_allow.push(required()?.to_owned()),
+        "device-ioctl-allow" => cli.device_ioctl_allow.push(required()?.to_owned()),
+        "expand-env" => cli.expand_env = flag()?,
         "explain" | "print-config" | "write-config" | "check-config" | "help" | "version"
-        | "no-config" => Err(config_error(
-            path,
-            line_no,
-            format!("'{}' is only allowed on the command line", escape_str(key)),
-        )),
-        _ => Err(config_error(
-            path,
-            line_no,
-            format!("unknown config option '{}'", escape_str(key)),
-        )),
-    }?;
-    if assignment.is_some() {
-        let correction = value.map_or_else(|| key.to_owned(), |v| format!("{key} {v}"));
-        return Err(config_error(
-            path,
-            line_no,
-            format!("expected KEY [VALUE], use '{}'", escape_str(&correction)),
-        ));
+        | "no-config" => return Err(format!("'{key}' is only allowed on the command line")),
+        _ => return Err(format!("unknown config option '{}'", key.escape_debug())),
     }
     Ok(())
 }
 
-fn set_config_flag(
-    target: &mut bool,
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: Option<&str>,
-) -> Result<(), CliParseError> {
-    if value.is_some() {
-        return Err(config_error(
-            path,
-            line_no,
-            format!("'{key}' does not take a value"),
-        ));
+pub(crate) fn parse_verbosity(raw: &str) -> Result<u8, &'static str> {
+    match raw.parse::<u8>() {
+        Ok(level @ 0..=MAX_VERBOSITY) => Ok(level),
+        _ => Err("expected 0-3"),
     }
-    *target = true;
-    Ok(())
-}
-
-fn config_value<'a>(
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: Option<&'a str>,
-) -> Result<&'a str, CliParseError> {
-    let value =
-        value.ok_or_else(|| config_error(path, line_no, format!("'{key}' requires a value")))?;
-    validate_config_value(key, value).map_err(|message| config_error(path, line_no, message))?;
-    Ok(value)
-}
-
-fn parse_config_value<T>(
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: Option<&str>,
-) -> Result<T, CliParseError>
-where
-    T: std::str::FromStr,
-    T::Err: fmt::Display,
-{
-    let raw = config_value(path, line_no, key, value)?;
-    raw.parse::<T>()
-        .map_err(|err| config_error(path, line_no, format!("invalid value for '{key}': {err}")))
-}
-
-fn parse_config_port(
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: Option<&str>,
-) -> Result<u16, CliParseError> {
-    let port = parse_config_value::<u16>(path, line_no, key, value)?;
-    validate_port(key, port).map_err(|err| config_error(path, line_no, err))
-}
-
-fn parse_config_verbosity(
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: Option<&str>,
-) -> Result<u8, CliParseError> {
-    let raw = config_value(path, line_no, key, value)?;
-    parse_verbosity(raw)
-        .map_err(|err| config_error(path, line_no, format!("invalid value for '{key}': {err}")))
-}
-
-pub(crate) fn parse_verbosity(raw: &str) -> Result<u8, String> {
-    let verbosity = raw.parse::<u8>().map_err(|err| err.to_string())?;
-    if verbosity > 3 {
-        return Err("expected 0-3".into());
-    }
-    Ok(verbosity)
 }
 
 fn config_error(path: &Path, line_no: usize, message: String) -> CliParseError {
     CliParseError::config(Error::usage(format!(
         "{}:{line_no}: {message}",
-        escape_os(path.as_os_str())
+        escape_path(path)
     )))
 }
 
-fn parse_signal(raw: &str) -> Result<String, String> {
-    ParentDeathSignal::parse(raw).map(|signal| signal.name.to_owned())
+const EXIT_RANGE: &str = "0-255";
+const PORT_RANGE: &str = "1-65535";
+const GRACE_FORMAT: &str = "an unsigned 64-bit integer in milliseconds";
+
+fn option_value<'a>(
+    parser: &'a mut Parser<impl Iterator<Item = OsString>>,
+    option: &str,
+) -> Result<&'a str, CliParseError> {
+    parser
+        .string()
+        .map_err(|err| option_osarg_error(option, err))
 }
 
-fn parse_port_value<I>(parser: &mut Parser<I>, option: &str) -> Result<u16, CliParseError>
-where
-    I: Iterator<Item = OsString>,
-{
-    let port = parser
-        .parse::<u16>()
-        .map_err(|err| option_osarg_error(option, err))?;
-    validate_port(option, port).map_err(CliParseError::message)
+fn signal_arg<T: FromStr<Err = CliParseError>>(
+    parser: &mut Parser<impl Iterator<Item = OsString>>,
+    option: &str,
+) -> Result<T, CliParseError> {
+    let raw = option_value(parser, option)?;
+    parse_signal(option, raw).map_err(CliParseError::message)
 }
 
-pub(crate) fn validate_port(option: &str, port: u16) -> Result<u16, String> {
-    if port == 0 {
-        return Err(format!("invalid value for {option}: 0 (expected 1-65535)"));
-    }
-    Ok(port)
+fn parse_signal<T: FromStr<Err = CliParseError>>(option: &str, raw: &str) -> Result<T, String> {
+    raw.parse().map_err(|err| format!("{option}: {err}"))
+}
+
+fn number_arg<T: FromStr>(
+    parser: &mut Parser<impl Iterator<Item = OsString>>,
+    option: &str,
+    expected: &str,
+) -> Result<T, CliParseError> {
+    let raw = option_value(parser, option)?;
+    parse_number(option, raw, expected).map_err(CliParseError::message)
+}
+
+fn parse_number<T: FromStr>(option: &str, raw: &str, expected: &str) -> Result<T, String> {
+    raw.parse()
+        .map_err(|_| invalid_value(option, raw, expected))
+}
+
+fn invalid_value(option: &str, raw: &str, expected: &str) -> String {
+    format!(
+        "invalid value for {option}: '{}' (expected {expected})",
+        raw.escape_debug()
+    )
 }
 
 fn from_osarg_error(err: osarg::Error) -> CliParseError {
@@ -1037,17 +950,22 @@ fn osarg_error_message(err: &osarg::Error) -> String {
                 format!("option name is invalid or not valid UTF-8: {name}")
             }
         }
-        _ => escape_str(&err.to_string()),
+        _ => err.to_string().escape_debug().collect(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::test_dir;
     #[cfg(target_family = "unix")]
     use std::os::unix::ffi::OsStringExt;
 
     type FlagCase<'a> = (&'a [&'a str], fn(&Cli) -> bool);
+
+    fn port(value: u16) -> NonZeroU16 {
+        NonZeroU16::new(value).unwrap()
+    }
 
     fn parse_ok<I, T>(args: I) -> Cli
     where
@@ -1058,24 +976,46 @@ mod tests {
     }
 
     #[test]
-    fn parse_signal_accepts_known_variants() {
-        assert_eq!(parse_signal("TERM").unwrap(), "SIGTERM");
-        assert_eq!(parse_signal("sigterm").unwrap(), "SIGTERM");
-        assert_eq!(parse_signal("SIGUSR1").unwrap(), "SIGUSR1");
+    fn parent_death_signal_round_trips_with_a_canonical_name() {
+        for (input, expected) in [
+            ("TERM", "SIGTERM"),
+            (" term ", "SIGTERM"),
+            ("sigterm", "SIGTERM"),
+            ("SIGUSR1", "SIGUSR1"),
+        ] {
+            let signal = input.parse::<ParentDeathSignal>().unwrap();
+            assert_eq!(signal.to_string(), expected);
+            let cli = parse_ok(["tino", "-p", input]);
+            assert_eq!(cli.pdeath, Some(signal));
+            let text = cli.config_text().unwrap();
+            assert_eq!(text, format!("parent-death-signal {expected}\n"));
+            let parsed = parse_config_content(Path::new("tino.conf"), &text).unwrap();
+            assert_eq!(parsed.pdeath, Some(signal));
+        }
     }
 
     #[test]
-    fn parse_signal_rejects_unknown_values() {
-        assert!(parse_signal("NOPE").is_err());
-        assert!(parse_signal("").is_err());
-    }
-
-    #[test]
-    fn parse_signal_rejects_unknown_values_without_raw_control_bytes() {
-        let message = parse_signal("\u{1b}[31m").expect_err("control-byte signal must fail");
-
-        assert!(message.contains(r"\u{1b}"));
-        assert!(!message.contains('\u{1b}'));
+    fn invalid_parent_death_signals_are_rejected_at_parse_time() {
+        for raw in ["NOPE", "", "\u{1b}[31m"] {
+            let err = raw.parse::<ParentDeathSignal>().unwrap_err();
+            let cli_err = Cli::try_parse_from(["tino", "-p", raw]).unwrap_err();
+            assert_eq!(cli_err.to_string(), format!("--parent-death-signal: {err}"));
+            assert_eq!(cli_err.failure_exit_code(), 2);
+            let line = format!("parent-death-signal {raw}\n");
+            let config_err = parse_config_content(Path::new("tino.conf"), &line).unwrap_err();
+            let message = config_err.to_string();
+            assert!(
+                message.starts_with("tino.conf:1:") && message.contains("parent-death-signal"),
+                "{message}"
+            );
+            for error in [cli_err, config_err] {
+                let message = error.to_string();
+                assert!(!message.contains('\u{1b}'));
+                if raw.contains('\u{1b}') {
+                    assert!(message.contains(r"\u{1b}[31m"), "{message}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1088,11 +1028,20 @@ mod tests {
 
     #[test]
     fn parse_help_and_version_as_control_flow() {
-        let help = Cli::try_parse_from(["tino", "--help"]).unwrap_err();
-        assert_eq!(help.kind(), CliParseErrorKind::Help);
+        for (arg, kind) in [
+            ("--help", CliParseErrorKind::Help),
+            ("-h", CliParseErrorKind::Help),
+            ("-ghv", CliParseErrorKind::Help),
+            ("--version", CliParseErrorKind::Version),
+            ("-V", CliParseErrorKind::Version),
+            ("-vV", CliParseErrorKind::Version),
+        ] {
+            let request = Cli::try_parse_from(["tino", arg, "--", "echo", "-h=false"]).unwrap_err();
+            assert_eq!(request.kind(), kind, "{arg}");
 
-        let version = Cli::try_parse_from(["tino", "-V"]).unwrap_err();
-        assert_eq!(version.kind(), CliParseErrorKind::Version);
+            let error = Cli::try_parse_from(["tino", arg, "--unknown"]).unwrap_err();
+            assert_eq!(error.kind(), CliParseErrorKind::Message, "{arg}");
+        }
     }
 
     #[test]
@@ -1150,18 +1099,20 @@ mod tests {
                 "--",
                 "echo",
                 "--no-config=false",
+                "-h=false",
             ],
             vec![
                 "tino",
                 "--exec-allow=--write-config=false",
                 "echo",
                 "--no-config=false",
+                "-h=false",
             ],
         ] {
             let cli = parse_ok(args);
             assert_eq!(cli.exec_allow, ["--write-config=false"]);
-            assert_eq!(cli.cmd, ["echo", "--no-config=false"]);
-            assert!(!cli.write_config);
+            assert_eq!(cli.cmd, ["echo", "--no-config=false", "-h=false"]);
+            assert_eq!(cli.mode, None);
             assert!(!cli.no_config);
         }
     }
@@ -1183,15 +1134,34 @@ mod tests {
     }
 
     #[test]
+    fn control_modes_allow_repeats_and_report_conflicts_in_argument_order() {
+        let modes = [
+            ("--explain", ControlMode::Explain),
+            ("--check-config", ControlMode::CheckConfig),
+            ("--write-config", ControlMode::WriteConfig),
+            ("--print-config", ControlMode::PrintConfig),
+        ];
+        for (first, mode) in modes {
+            for (second, _) in modes {
+                let result = Cli::try_parse_from(["tino", first, second]);
+                if first == second {
+                    assert_eq!(result.unwrap().mode, Some(mode));
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("{first} cannot be used with {second}")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_rejects_conflicting_control_options() {
         for (args, expected) in [
             (
                 ["--check-config", "--verbose"],
                 "--check-config does not accept --verbose",
-            ),
-            (
-                ["--explain", "--print-config"],
-                "--print-config cannot be used with --explain",
             ),
             (
                 ["--write-config", "service"],
@@ -1231,10 +1201,6 @@ mod tests {
                 cli.scope_abstract_unix
             }),
             (&["tino", "--expand-env"], |cli| cli.expand_env),
-            (&["tino", "--explain"], |cli| cli.explain),
-            (&["tino", "--print-config"], |cli| cli.print_config),
-            (&["tino", "--write-config"], |cli| cli.write_config),
-            (&["tino", "--check-config"], |cli| cli.check_config),
             (&["tino", "--no-config"], |cli| cli.no_config),
         ];
 
@@ -1246,19 +1212,12 @@ mod tests {
 
     #[test]
     fn parse_supports_value_option_spellings() {
+        let term = |cli: &Cli| cli.pdeath == Some("TERM".parse().unwrap());
         let cases: &[FlagCase<'_>] = &[
-            (&["tino", "-p", "TERM"], |cli| {
-                cli.pdeath.as_deref() == Some("SIGTERM")
-            }),
-            (&["tino", "-pTERM"], |cli| {
-                cli.pdeath.as_deref() == Some("SIGTERM")
-            }),
-            (&["tino", "--parent-death-signal", "TERM"], |cli| {
-                cli.pdeath.as_deref() == Some("SIGTERM")
-            }),
-            (&["tino", "--parent-death-signal=TERM"], |cli| {
-                cli.pdeath.as_deref() == Some("SIGTERM")
-            }),
+            (&["tino", "-p", "TERM"], term),
+            (&["tino", "-pTERM"], term),
+            (&["tino", "--parent-death-signal", "TERM"], term),
+            (&["tino", "--parent-death-signal=TERM"], term),
             (&["tino", "-e", "3"], |cli| cli.remap_exit == vec![3]),
             (&["tino", "--remap-exit", "3"], |cli| {
                 cli.remap_exit == vec![3]
@@ -1283,16 +1242,16 @@ mod tests {
                 cli.write_preset == vec![WritePreset::Runtime]
             }),
             (&["tino", "--bind-tcp-allow", "80"], |cli| {
-                cli.bind_tcp_allow == vec![80]
+                cli.bind_tcp_allow == [port(80)]
             }),
             (&["tino", "--bind-tcp-allow=80"], |cli| {
-                cli.bind_tcp_allow == vec![80]
+                cli.bind_tcp_allow == [port(80)]
             }),
             (&["tino", "--connect-tcp-allow", "443"], |cli| {
-                cli.connect_tcp_allow == vec![443]
+                cli.connect_tcp_allow == [port(443)]
             }),
             (&["tino", "--connect-tcp-allow=443"], |cli| {
-                cli.connect_tcp_allow == vec![443]
+                cli.connect_tcp_allow == [port(443)]
             }),
             (&["tino", "--exec-allow", "/bin/sh"], |cli| {
                 cli.exec_allow == vec!["/bin/sh"]
@@ -1343,8 +1302,8 @@ mod tests {
 
         assert_eq!(cli.remap_exit, vec![3, 7]);
         assert_eq!(cli.write_allow, vec!["/tmp", "/run"]);
-        assert_eq!(cli.bind_tcp_allow, vec![80, 443]);
-        assert_eq!(cli.connect_tcp_allow, vec![8080, 8443]);
+        assert_eq!(cli.bind_tcp_allow, [port(80), port(443)]);
+        assert_eq!(cli.connect_tcp_allow, [port(8080), port(8443)]);
         assert_eq!(cli.exec_allow, vec!["/bin/sh", "/usr/bin/env"]);
         assert_eq!(cli.device_ioctl_allow, vec!["/dev/null", "/dev/pts"]);
     }
@@ -1406,7 +1365,7 @@ mod tests {
             Cli::try_parse_with_config_from(args, || Ok(Cli::default())).unwrap(),
         ] {
             assert!(cli.subreaper);
-            assert_eq!(cli.pdeath.as_deref(), Some("SIGTERM"));
+            assert_eq!(cli.pdeath, Some("SIGTERM".parse().unwrap()));
             assert_eq!(cli.verbosity, 1);
             assert!(cli.warn_on_reap);
             assert!(cli.pgroup_kill);
@@ -1417,17 +1376,14 @@ mod tests {
             assert_eq!(cli.write_preset, vec![WritePreset::Runtime]);
             assert!(cli.restrict_warn_only);
             assert!(cli.write_no_dev);
-            assert_eq!(cli.bind_tcp_allow, vec![80, 443]);
-            assert_eq!(cli.connect_tcp_allow, vec![8080]);
+            assert_eq!(cli.bind_tcp_allow, [port(80), port(443)]);
+            assert_eq!(cli.connect_tcp_allow, [port(8080)]);
             assert!(cli.scope_signals);
             assert!(cli.scope_abstract_unix);
             assert_eq!(cli.exec_allow, vec!["/bin/sh"]);
             assert_eq!(cli.device_ioctl_allow, vec!["/dev/null"]);
             assert!(cli.expand_env);
-            assert!(cli.explain);
-            assert!(!cli.print_config);
-            assert!(!cli.write_config);
-            assert!(!cli.check_config);
+            assert_eq!(cli.mode, Some(ControlMode::Explain));
             assert!(!cli.no_config);
             assert_eq!(cli.cmd, vec!["/bin/echo", "hello"]);
         }
@@ -1470,7 +1426,7 @@ mod tests {
 
         assert!(cli.subreaper);
         assert!(cli.pgroup_kill);
-        assert_eq!(cli.pdeath.as_deref(), Some("SIGTERM"));
+        assert_eq!(cli.pdeath, Some("SIGTERM".parse().unwrap()));
         assert_eq!(cli.verbosity, 2);
         assert_eq!(cli.remap_exit, vec![3]);
         assert_eq!(cli.grace_ms, Some(250));
@@ -1479,8 +1435,8 @@ mod tests {
         assert_eq!(cli.write_preset, vec![WritePreset::Runtime]);
         assert!(cli.restrict_warn_only);
         assert!(cli.write_no_dev);
-        assert_eq!(cli.bind_tcp_allow, vec![8900]);
-        assert_eq!(cli.connect_tcp_allow, vec![11800]);
+        assert_eq!(cli.bind_tcp_allow, [port(8900)]);
+        assert_eq!(cli.connect_tcp_allow, [port(11800)]);
         assert!(cli.scope_signals);
         assert!(cli.scope_abstract_unix);
         assert_eq!(cli.exec_allow, vec!["/opt/app"]);
@@ -1498,7 +1454,7 @@ mod tests {
         .expect("parse config with long option prefixes");
 
         assert_eq!(cli.write_allow, vec!["/data/logs"]);
-        assert_eq!(cli.bind_tcp_allow, vec![8900]);
+        assert_eq!(cli.bind_tcp_allow, [port(8900)]);
     }
 
     #[test]
@@ -1513,19 +1469,47 @@ mod tests {
     }
 
     #[test]
+    fn config_reports_missing_and_unexpected_values_at_the_source_line() {
+        for (line, reason) in [
+            ("warn-on-reap no", "'warn-on-reap' does not take a value"),
+            ("--grace-ms", "'grace-ms' requires a value"),
+            ("exec-allow", "'exec-allow' requires a value"),
+        ] {
+            let error = parse_config_content(Path::new("tino.conf"), &format!("# init\n{line}"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), format!("tino.conf:2: {reason}"));
+        }
+    }
+
+    #[test]
+    fn config_reports_missing_keys_at_the_source_line() {
+        for line in ["--", "-- subreaper", "--=foo", "=42"] {
+            let error = parse_config_content(Path::new("tino.conf"), &format!("# init\n{line}"))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "tino.conf:2: missing config key (expected KEY [VALUE])",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn config_assignment_error_shows_the_line_and_correct_syntax() {
         let path = Path::new("service.conf");
-        for (line, correction) in [
-            ("grace-ms=5000", "grace-ms 5000"),
-            ("--write-allow=/logs/file #1", "write-allow /logs/file #1"),
+        for line in [
+            "grace-ms=oops",
+            "grace-ms=5000",
+            "--grace-ms=",
+            "subreaper=true",
+            "--write-allow=/logs/file #1",
         ] {
             let err = parse_config_content(path, &format!("# settings\n\n{line}\n")).unwrap_err();
             assert_eq!(err.kind(), CliParseErrorKind::Config);
-            let message = err.to_string();
-            assert!(message.contains("service.conf:3:"), "{message}");
-            assert!(
-                message.contains(&format!("use '{correction}'")),
-                "{message}"
+            assert_eq!(
+                err.to_string(),
+                "service.conf:3: expected KEY [VALUE], use whitespace instead of '='",
+                "{line}"
             );
         }
     }
@@ -1534,10 +1518,11 @@ mod tests {
     fn config_path_values_preserve_hashes_and_equals_signs() {
         let cli = parse_config_content(
             Path::new("service.conf"),
-            "# a comment\nwrite-allow /logs/a=b #1\n",
+            "# a comment\nwrite-allow /logs/a=b #1\nexec-allow =runner\n",
         )
         .unwrap();
         assert_eq!(cli.write_allow, ["/logs/a=b #1"]);
+        assert_eq!(cli.exec_allow, ["=runner"]);
     }
 
     #[test]
@@ -1559,17 +1544,8 @@ mod tests {
     #[test]
     fn optional_config_rejects_dangling_symlink() {
         use std::os::unix::fs::symlink;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "tino-dangling-config-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).expect("create config fixture");
+        let dir = test_dir("dangling-config");
         let path = dir.join("tino.conf");
         let target = dir.join("policy.conf");
         fs::write(&target, "subreaper\n").expect("write config target");
@@ -1579,7 +1555,6 @@ mod tests {
         fs::remove_file(&target).expect("remove config target");
         let absent = load_config(&target, false);
         let dangling = load_config(&path, false);
-        fs::remove_dir_all(&dir).expect("remove config fixture");
 
         assert!(valid.expect("valid config link should load").subreaper);
         assert!(absent.is_ok(), "absent optional config should use defaults");
@@ -1624,15 +1599,9 @@ mod tests {
         use std::io::Write;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
-        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, Instant};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("tino-fifo-config-{}-{nanos}", std::process::id()));
-        fs::create_dir(&dir).expect("create config fixture");
+        let dir = test_dir("fifo-config");
         let path = dir.join("tino.conf");
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: the NUL-terminated path belongs to this test's fresh directory.
@@ -1664,7 +1633,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let result = reader.join().unwrap();
-        fs::remove_dir_all(dir).expect("remove config fixture");
         let error = result.expect_err("a FIFO must not be accepted as configuration");
         assert_eq!(error.kind(), CliParseErrorKind::Config);
         assert!(error.to_string().contains("not a regular file"));
@@ -1681,26 +1649,16 @@ mod tests {
 
     #[test]
     fn config_reports_invalid_utf8_in_regular_files() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "tino-nonutf8-config-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = test_dir("nonutf8-config");
+        let path = dir.join("服务.conf");
         fs::write(&path, b"subreaper\n\xff").expect("write invalid UTF-8 fixture");
-        let result = load_config(&path, false);
-        fs::remove_file(&path).expect("remove config fixture");
-        let error = result.expect_err("non-UTF-8 configuration must fail");
+        let error = load_config(&path, false).expect_err("non-UTF-8 configuration must fail");
         assert_eq!(error.kind(), CliParseErrorKind::Config);
         assert_eq!(error.error.exit_code(), 2);
         assert!(
             error.to_string().contains(&format!(
                 "{}:2: config line is not valid UTF-8",
-                path.display()
+                path.to_str().unwrap().escape_debug()
             )),
             "{error}"
         );
@@ -1708,8 +1666,7 @@ mod tests {
 
     #[test]
     fn required_config_distinguishes_invalid_content_from_read_failure() {
-        let dir = std::env::temp_dir().join(format!("tino-config-status-{}", std::process::id()));
-        fs::create_dir(&dir).expect("create config fixture");
+        let dir = test_dir("config-status");
         let path = dir.join("tino.conf");
         for content in [&b"verbosity 4\n"[..], b"typo\n", b"\xff"] {
             fs::write(&path, content).expect("write invalid config");
@@ -1724,7 +1681,6 @@ mod tests {
         );
         fs::remove_file(&path).expect("remove config");
         let err = Cli::load_required_config(&path).expect_err("missing required config must fail");
-        fs::remove_dir(dir).expect("remove config fixture");
         assert_eq!(err.exit_code(), 1, "{err}");
         assert_eq!(
             err.source()
@@ -1764,15 +1720,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_config_content_rejects_verbosity_above_effective_max() {
-        let err = parse_config_content(Path::new(DEFAULT_CONFIG_PATH), "verbosity 4\n")
-            .expect_err("unsupported config verbosity must fail");
+    fn invalid_config_verbosity_reports_the_supported_range() {
+        for value in ["4", "256", "-1", "noise"] {
+            let config = format!("verbosity {value}\n");
+            let err = parse_config_content(Path::new(DEFAULT_CONFIG_PATH), &config)
+                .expect_err("unsupported config verbosity must fail");
 
-        assert_eq!(err.kind(), CliParseErrorKind::Config);
-        assert!(
-            err.to_string().contains("expected 0-3"),
-            "unexpected verbosity range error: {err}"
-        );
+            assert_eq!(err.kind(), CliParseErrorKind::Config);
+            assert!(err.to_string().contains("expected 0-3"), "{value}: {err}");
+        }
     }
 
     #[test]
@@ -1815,11 +1771,15 @@ mod tests {
         ] {
             let error = Cli::try_parse_from(["tino", "--stop-signal", value]).unwrap_err();
             assert!(
-                error.to_string().contains("stop signal"),
+                error.to_string().starts_with("--stop-signal: "),
                 "{value}: {error}"
             );
             let config = format!("stop-signal {value}\n");
-            assert!(parse_config_content(Path::new(DEFAULT_CONFIG_PATH), &config).is_err());
+            let err = parse_config_content(Path::new("tino.conf"), &config).unwrap_err();
+            assert!(
+                err.to_string().starts_with("tino.conf:1: stop-signal: "),
+                "{err}"
+            );
         }
     }
 
@@ -1958,39 +1918,6 @@ mod tests {
     }
 
     #[test]
-    fn config_text_rejects_manual_values_that_would_not_parse_back() {
-        let invalid_signal = Cli {
-            pdeath: Some("\u{1b}[31m".into()),
-            ..Cli::default()
-        };
-        let message = invalid_signal
-            .config_text()
-            .expect_err("invalid manual pdeath signal must fail");
-        assert!(message.contains("invalid signal"));
-        assert!(message.contains(r"\u{1b}"));
-        assert!(!message.contains('\u{1b}'));
-
-        for cli in [
-            Cli {
-                bind_tcp_allow: vec![0],
-                ..Cli::default()
-            },
-            Cli {
-                connect_tcp_allow: vec![0],
-                ..Cli::default()
-            },
-        ] {
-            let err = cli
-                .config_text()
-                .expect_err("zero TCP port must not be serialized");
-            assert!(
-                err.contains("expected 1-65535"),
-                "unexpected zero-port serialization error: {err}"
-            );
-        }
-    }
-
-    #[test]
     fn cli_args_apply_on_top_of_config_content() {
         let base = parse_config_content(
             Path::new(DEFAULT_CONFIG_PATH),
@@ -2029,11 +1956,11 @@ mod tests {
             vec![WritePreset::Tmp, WritePreset::Runtime]
         );
         assert_eq!(cli.remap_exit, vec![7, 9]);
-        assert_eq!(cli.bind_tcp_allow, vec![8900, 9090]);
-        assert_eq!(cli.connect_tcp_allow, vec![443, 8443]);
+        assert_eq!(cli.bind_tcp_allow, [port(8900), port(9090)]);
+        assert_eq!(cli.connect_tcp_allow, [port(443), port(8443)]);
         assert_eq!(cli.exec_allow, vec!["/bin/sh", "/usr/bin/env"]);
         assert_eq!(cli.device_ioctl_allow, vec!["/dev/null", "/dev/pts"]);
-        assert_eq!(cli.pdeath.as_deref(), Some("SIGUSR1"));
+        assert_eq!(cli.pdeath, Some("SIGUSR1".parse().unwrap()));
         assert_eq!(cli.verbosity, 2);
         assert_eq!(cli.grace_ms, Some(250));
         assert_eq!(cli.cmd, vec!["/bin/echo", "${MESSAGE:-ok}"]);
@@ -2163,81 +2090,85 @@ mod tests {
     }
 
     #[test]
-    fn invalid_numeric_values_identify_their_option() {
-        for option in [
-            "--grace-ms",
-            "--remap-exit",
-            "--bind-tcp-allow",
-            "--connect-tcp-allow",
+    fn numeric_options_report_the_same_constraints_in_arguments_and_config() {
+        for (key, expected, invalid) in [
+            ("remap-exit", "0-255", ["-1", "256"]),
+            (
+                "grace-ms",
+                "an unsigned 64-bit integer in milliseconds",
+                ["10s", "18446744073709551616"],
+            ),
+            ("bind-tcp-allow", "1-65535", ["0", "65536"]),
+            ("connect-tcp-allow", "1-65535", ["0", "65536"]),
         ] {
-            let err = Cli::try_parse_from(["tino", option, "abc"]).unwrap_err();
-            assert_eq!(err.to_string(), format!("{option}: invalid value: abc"));
+            let option = format!("--{key}");
+            for raw in invalid.into_iter().chain(["abc", "\u{1b}[31m"]) {
+                let cli = Cli::try_parse_from(["tino", &option, raw]).unwrap_err();
+                assert_eq!(cli.kind(), CliParseErrorKind::Message);
+                let line = format!("{key} {raw}\n");
+                let config = parse_config_content(Path::new("tino.conf"), &line).unwrap_err();
+                assert_eq!(config.kind(), CliParseErrorKind::Config);
+                let detail = format!("'{}' (expected {expected})", raw.escape_debug());
+                assert_eq!(
+                    cli.to_string(),
+                    format!("invalid value for {option}: {detail}")
+                );
+                assert_eq!(
+                    config.to_string(),
+                    format!("tino.conf:1: invalid value for {key}: {detail}")
+                );
+            }
         }
     }
 
     #[test]
-    fn parse_rejects_invalid_numeric_value() {
-        let cases = [
-            ["tino", "-e", "256"],
-            ["tino", "--bind-tcp-allow", "0"],
-            ["tino", "--bind-tcp-allow", "70000"],
-            ["tino", "--connect-tcp-allow", "0"],
-            ["tino", "--connect-tcp-allow", "70000"],
-            ["tino", "--grace-ms", "abc"],
-        ];
+    fn numeric_arguments_show_empty_values_and_identify_short_options() {
+        for (short, long, invalid) in [("-e", "--remap-exit", "256"), ("-t", "--grace-ms", "-1")] {
+            let error = |args| Cli::try_parse_from(args).unwrap_err().to_string();
+            assert_eq!(
+                error(["tino", short, invalid]),
+                error(["tino", long, invalid])
+            );
+            let empty = Cli::try_parse_from(["tino", &format!("{long}=")]).unwrap_err();
+            assert!(empty.to_string().contains("''"), "{empty}");
+        }
+    }
 
-        for args in cases {
-            let err = Cli::try_parse_from(args).unwrap_err();
+    #[test]
+    fn tcp_port_boundaries_round_trip() {
+        for key in ["bind-tcp-allow", "connect-tcp-allow"] {
+            let option = format!("--{key}");
+            let cli = parse_ok(["tino", &option, "1", &option, "65535"]);
+            let text = cli.config_text().unwrap();
+            assert_eq!(text, format!("{key} 1\n{key} 65535\n"));
+            let parsed = parse_config_content(Path::new("tino.conf"), &text).unwrap();
+            assert_eq!(parsed.bind_tcp_allow, cli.bind_tcp_allow);
+            assert_eq!(parsed.connect_tcp_allow, cli.connect_tcp_allow);
+        }
+    }
+
+    #[test]
+    fn invalid_write_presets_show_the_exact_value_and_choices() {
+        for (raw, shown) in [
+            ("", "''"),
+            ("tmp ", "'tmp '"),
+            (" runtime", "' runtime'"),
+            ("logs", "'logs'"),
+            ("\u{1b}[31m", r"'\u{1b}[31m'"),
+        ] {
+            let err = Cli::try_parse_from(["tino", &format!("--write-preset={raw}")]).unwrap_err();
             assert_eq!(err.kind(), CliParseErrorKind::Message);
-            assert!(
-                err.to_string().contains("invalid value")
-                    || err.to_string().contains("invalid digit")
-                    || err.to_string().contains("number too large"),
-                "unexpected numeric parse error for {args:?}: {err}"
+            assert_eq!(
+                err.to_string(),
+                format!("invalid value for --write-preset: {shown} (expected tmp or runtime)")
             );
         }
-    }
 
-    #[test]
-    fn parse_rejects_invalid_numeric_value_without_raw_control_bytes() {
-        let err = Cli::try_parse_from(["tino", "--grace-ms", "\u{1b}[31m"]).unwrap_err();
-        let message = err.to_string();
-
-        assert_eq!(err.kind(), CliParseErrorKind::Message);
-        assert!(message.contains("invalid value"));
-        assert!(message.contains(r"\u{1b}"));
-        assert!(!message.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn parse_config_content_rejects_zero_tcp_ports() {
-        for config in ["bind-tcp-allow 0\n", "connect-tcp-allow 0\n"] {
-            let err = parse_config_content(Path::new(DEFAULT_CONFIG_PATH), config)
-                .expect_err("zero tcp port must fail");
-            assert_eq!(err.kind(), CliParseErrorKind::Config);
-            assert!(
-                err.to_string().contains("expected 1-65535"),
-                "unexpected port range error for {config:?}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_rejects_invalid_write_preset() {
-        let err = Cli::try_parse_from(["tino", "--write-preset", "logs"]).unwrap_err();
-        assert_eq!(err.kind(), CliParseErrorKind::Message);
-        assert!(err.to_string().contains("invalid value for --write-preset"));
-    }
-
-    #[test]
-    fn parse_rejects_invalid_write_preset_without_raw_control_bytes() {
-        let err = Cli::try_parse_from(["tino", "--write-preset", "\u{1b}[31m"]).unwrap_err();
-        let message = err.to_string();
-
-        assert_eq!(err.kind(), CliParseErrorKind::Message);
-        assert!(message.contains("invalid value for --write-preset"));
-        assert!(message.contains(r"\u{1b}"));
-        assert!(!message.contains('\u{1b}'));
+        let err = parse_config_content(Path::new("tino.conf"), "write-preset logs").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "tino.conf:1: invalid value for write-preset: 'logs' (expected tmp or runtime)"
+        );
     }
 
     #[cfg(target_family = "unix")]
@@ -2248,6 +2179,9 @@ mod tests {
             "--stop-signal",
             "--write-allow",
             "--grace-ms",
+            "--remap-exit",
+            "--bind-tcp-allow",
+            "--write-preset",
         ] {
             let err = Cli::try_parse_from([
                 OsString::from("tino"),

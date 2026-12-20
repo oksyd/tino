@@ -2,12 +2,15 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::num::NonZeroU16;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::sys::{self, Errno};
+use crate::diagnostic::escape_path;
 
+#[derive(Default)]
 pub(super) struct LandlockConfig {
     pub write_requested: bool,
     pub exec_requested: bool,
@@ -15,8 +18,8 @@ pub(super) struct LandlockConfig {
     pub preset_names: Vec<&'static str>,
     pub writable_dirs: Vec<PinnedPath>,
     pub dev_dir: Option<PinnedPath>,
-    pub bind_tcp_ports: Vec<u16>,
-    pub connect_tcp_ports: Vec<u16>,
+    pub bind_tcp_ports: Vec<NonZeroU16>,
+    pub connect_tcp_ports: Vec<NonZeroU16>,
     pub scope_signals: bool,
     pub scope_abstract_unix: bool,
     pub exec_allow_paths: Vec<PinnedPath>,
@@ -25,10 +28,15 @@ pub(super) struct LandlockConfig {
 
 /// An opened policy object. Its path is only a diagnostic label: validation,
 /// interpreter inspection and rule creation must all use this same object.
-#[derive(Debug)]
 pub(super) struct PinnedPath {
     path: PathBuf,
     file: File,
+}
+
+impl fmt::Debug for PinnedPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{}\"", escape_path(self.path()))
+    }
 }
 
 impl PinnedPath {
@@ -66,7 +74,7 @@ impl PinnedPath {
     }
 
     pub(super) fn may_execute(&self) -> sys::Result<bool> {
-        sys::may_execute_at(self.file.as_raw_fd(), c"")
+        sys::may_execute(self.file.as_fd())
     }
 
     pub(super) fn open_read(&self) -> io::Result<File> {
@@ -95,7 +103,7 @@ pub(super) enum LandlockError<'a> {
         errno: Errno,
     },
     AddNetPortRule {
-        port: u16,
+        port: NonZeroU16,
         action: &'static str,
         errno: Errno,
     },
@@ -126,7 +134,7 @@ impl fmt::Display for LandlockError<'_> {
                 errno
             }
             Self::AddRule { path, errno } => {
-                write!(f, "add rule {}", path.as_os_str().as_bytes().escape_ascii())?;
+                write!(f, "add rule {}", escape_path(path))?;
                 errno
             }
             Self::AddNetPortRule {
@@ -456,13 +464,13 @@ fn add_path_beneath_rule(
 
 fn add_net_port_rule(
     ruleset_fd: i32,
-    port: u16,
+    port: NonZeroU16,
     allowed_access: u64,
     action: &'static str,
 ) -> Result<(), LandlockError<'static>> {
     let attr = LandlockNetPortAttr {
         allowed_access,
-        port: u64::from(port),
+        port: u64::from(port.get()),
     };
     // SAFETY: calling the Landlock add_rule syscall with a pointer to a C-compatible struct.
     let ret = unsafe {

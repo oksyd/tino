@@ -16,7 +16,9 @@ fn require_abi(version: u32) -> bool {
 
 fn run_policy(config: &LandlockConfig, args: &[&str]) -> i32 {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let mask = SigSet::thread_get_mask().expect("read test signal mask");
+    let mask = SigSet::empty()
+        .block_on_thread()
+        .expect("read test signal mask");
     let signals = ChildSignals {
         mask: &mask,
         supervisor_fd: SignalFd::new(&mask).unwrap(),
@@ -139,25 +141,16 @@ fn disappearing_exec_candidates_do_not_disable_execution_restrictions() {
     let candidate = root.join("allowed");
     std::fs::copy("/bin/true", &candidate).unwrap();
     let context = ExecContext::from_env([("PATH".into(), root.as_os_str().to_owned())]);
-    let candidates = executable_paths_in_search_path(
-        "allowed",
-        &context.search_path(default_exec_search_path),
-        None,
-    );
-    assert_eq!(candidates, vec![candidate.clone()]);
+    context
+        .insert_exec_path(&mut PinnedPaths::new(), ExecAllowMode::Strict, "allowed")
+        .expect("resolve existing PATH candidate");
 
-    // A PATH match can disappear between discovery and pinning. Optional
-    // candidate probing tolerates that race, leaving no executable grants.
+    // Only automatic discovery tolerates a missing executable. It must
+    // leave the execution restriction active with no executable grants.
     std::fs::remove_file(&candidate).unwrap();
     let mut paths = PinnedPaths::new();
     for mode in [ExecAllowMode::Strict, ExecAllowMode::Auto] {
-        let result = insert_exec_search_candidates(
-            &mut paths,
-            candidates.clone(),
-            &mut ExecVisits::new(),
-            mode,
-            &context,
-        );
+        let result = context.insert_exec_path(&mut paths, mode, "allowed");
         assert_eq!(result.is_ok(), mode == ExecAllowMode::Auto, "{result:?}");
     }
     assert!(paths.is_empty());
@@ -234,6 +227,6 @@ fn interpreter_discovery_reads_validated_inode_after_replacement() {
     std::fs::write(&script, b"#!/bin/false\n").unwrap();
     assert_eq!(
         detect_pinned_exec_interpreter(&pinned).expect("inspect pinned script"),
-        Some(ExecInterpreter::Candidate(PathBuf::from("/bin/sh")))
+        Some(ExecInterpreter::Shebang("/bin/sh".into(), None))
     );
 }

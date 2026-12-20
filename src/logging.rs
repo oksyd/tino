@@ -35,6 +35,7 @@ pub(crate) fn with_verbosity<T>(verbosity: u8, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn debug_enabled() -> bool {
     enabled(Level::Debug)
 }
@@ -43,6 +44,7 @@ pub(crate) fn warn(args: fmt::Arguments<'_>) {
     log(Level::Warn, args);
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn info(args: fmt::Arguments<'_>) {
     log(Level::Info, args);
 }

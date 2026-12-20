@@ -40,10 +40,12 @@ mod signals;
 /// through [`Cli::parse`], [`Cli::parse_from`], or [`Cli::try_parse_from`],
 /// rather than by manually filling every field.
 pub use cli::{
-    Cli, CliParseError, CliParseErrorKind, DEFAULT_CONFIG_PATH, StopSignal, WritePreset,
+    Cli, CliParseError, CliParseErrorKind, ControlMode, DEFAULT_CONFIG_PATH, StopSignal,
+    WritePreset,
 };
 
 pub use error::{Context, Error, Result};
+pub use signals::ParentDeathSignal;
 
 /// Execute `tino` with a parsed [`Cli`] configuration.
 ///
@@ -71,19 +73,6 @@ pub fn run(cli: Cli) -> Result<i32> {
     platform::run(cli)
 }
 
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub mod bench_support {
-    use crate::Result;
-
-    pub fn resolve_command_args(cmd: &[String], expand_env: bool) -> Result<Vec<String>> {
-        crate::platform::bench_resolve_command_args(cmd, expand_env)
-    }
-
-    pub fn parse_shebang_interpreter(bytes: &[u8]) -> Option<String> {
-        crate::platform::bench_parse_shebang_interpreter(bytes)
-    }
-
-    pub fn parse_elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
-        crate::platform::bench_parse_elf_interpreter(bytes)
-    }
-}
+pub use platform::unix::bench_support;

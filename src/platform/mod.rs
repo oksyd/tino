@@ -4,7 +4,7 @@ use crate::{
     diagnostic::escape_os,
     logging,
 };
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Write};
@@ -23,7 +23,8 @@ cfg_select! {
 }
 
 pub fn run(mut cli: Cli) -> Result<i32> {
-    match cli.control_mode().map_err(Error::usage)? {
+    cli.validate_mode().map_err(Error::usage)?;
+    match cli.mode {
         Some(ControlMode::CheckConfig) => {
             let config = Cli::load_required_config(Path::new(DEFAULT_CONFIG_PATH))?;
             platform_impl::validate_landlock_config(&config)?;
@@ -40,124 +41,68 @@ pub fn run(mut cli: Cli) -> Result<i32> {
             write_stdout(config_text.as_bytes())?;
             return Ok(0);
         }
+        None if cli.cmd.is_empty() => return Err(Error::usage("missing CMD")),
         Some(ControlMode::Explain) | None => {}
     }
 
-    let env_defaults = apply_env_defaults(&mut cli);
+    cli.validate_allow_paths()?;
+    // Only nonzero statuses can change the service's result.
+    cli.remap_exit.retain(|&code| code != 0);
+    cli.remap_exit.sort_unstable();
+    cli.remap_exit.dedup();
     let warn_implies_subreaper = cli.warn_on_reap && !cli.subreaper;
-    if warn_implies_subreaper {
-        cli.subreaper = true;
-    }
+    cli.subreaper |= cli.warn_on_reap;
+    let env_defaults = apply_env_defaults(&mut cli);
 
     logging::with_verbosity(cli.resolved_verbosity(), || {
-        if cli.explain {
+        if cli.mode == Some(ControlMode::Explain) {
             return explain(cli, &env_defaults, warn_implies_subreaper);
         }
-        env_defaults.emit();
+        env_defaults.emit(&cli);
         if warn_implies_subreaper {
             logging::debug(format_args!("subreaper enabled via --warn-on-reap"));
-        }
-
-        if cli.cmd.is_empty() {
-            return Err(Error::usage("missing CMD (use --help)"));
         }
 
         platform_impl::run_impl(cli)
     })
 }
 
-pub(crate) fn bench_resolve_command_args(cmd: &[String], expand_env: bool) -> Result<Vec<String>> {
-    cfg_select! {
-        target_os = "linux" => {
-            platform_impl::bench_resolve_command_args(cmd, expand_env)
-        }
-        _ => {
-            let _ = (cmd, expand_env);
-            bail!("bench support is only available on Linux")
-        }
-    }
-}
-
-pub(crate) fn bench_parse_shebang_interpreter(bytes: &[u8]) -> Option<String> {
-    cfg_select! {
-        target_os = "linux" => {
-            unix::bench_parse_shebang_interpreter(bytes)
-        }
-        _ => {
-            let _ = bytes;
-            None
-        }
-    }
-}
-
-pub(crate) fn bench_parse_elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
-    cfg_select! {
-        target_os = "linux" => {
-            unix::bench_parse_elf_interpreter(bytes)
-        }
-        _ => {
-            let _ = bytes;
-            bail!("bench support is only available on Linux")
-        }
-    }
-}
-
 #[derive(Default)]
 struct EnvDefaultLog {
-    subreaper_env: Option<(&'static str, bool)>,
-    pgroup_env: Option<(&'static str, bool)>,
-    verbosity_env: Option<(&'static str, u8)>,
+    subreaper_env: Option<&'static str>,
+    pgroup_env: Option<&'static str>,
+    verbosity_env: Option<&'static str>,
     warnings: Vec<String>,
 }
 
-#[derive(Default)]
-struct LandlockExplain {
-    write_requested: bool,
-    exec_requested: bool,
-    warn_only: bool,
-    auto_allow_dev: bool,
-    preset_names: Vec<&'static str>,
-    writable_dirs: Vec<String>,
-    bind_tcp_ports: Vec<u16>,
-    connect_tcp_ports: Vec<u16>,
-    scope_signals: bool,
-    scope_abstract_unix: bool,
-    exec_allow_paths: Vec<String>,
-    device_ioctl_allow_paths: Vec<String>,
-}
-
 impl EnvDefaultLog {
-    fn emit(&self) {
-        for (setting, applied) in [
-            ("subreaper", self.subreaper_env),
-            ("process group kill", self.pgroup_env),
+    fn emit(self, cli: &Cli) {
+        for (setting, source, enabled) in [
+            ("subreaper", self.subreaper_env, cli.subreaper),
+            ("process group kill", self.pgroup_env, cli.pgroup_kill),
         ] {
-            if let Some((name, enabled)) = applied {
+            if let Some(name) = source {
                 let state = if enabled { "enabled" } else { "disabled" };
                 logging::debug(format_args!("{setting} {state} via {name}"));
             }
         }
-        if let Some((name, level)) = self.verbosity_env {
-            logging::debug(format_args!("verbosity sourced from {name}: {level}"));
+        if let Some(name) = self.verbosity_env {
+            logging::debug(format_args!(
+                "verbosity sourced from {name}: {}",
+                cli.verbosity
+            ));
         }
-        for warning in &self.warnings {
+        for warning in self.warnings {
             logging::warn(format_args!("{warning}"));
         }
     }
 }
 
 fn apply_env_defaults(cli: &mut Cli) -> EnvDefaultLog {
-    apply_env_defaults_with(cli, std::env::var_os)
-}
-
-fn apply_env_defaults_with(
-    cli: &mut Cli,
-    mut lookup: impl FnMut(&'static str) -> Option<OsString>,
-) -> EnvDefaultLog {
-    let mut env_default = |native, tini| {
+    let env_default = |native, tini| {
         [native, tini]
             .into_iter()
-            .find_map(|name| lookup(name).map(|raw| (name, raw)))
+            .find_map(|name| std::env::var_os(name).map(|raw| (name, raw)))
     };
     let mut log = EnvDefaultLog::default();
     for (native, tini, flag, applied) in [
@@ -184,7 +129,7 @@ fn apply_env_defaults_with(
             match parsed {
                 Some(enabled) => {
                     *flag = enabled;
-                    *applied = Some((name, enabled));
+                    *applied = Some(name);
                 }
                 None => log.warnings.push(format!(
                     "invalid boolean env default: {name}={}",
@@ -199,7 +144,7 @@ fn apply_env_defaults_with(
         match parse_env_verbosity(&raw) {
             Ok(parsed) => {
                 cli.verbosity = parsed;
-                log.verbosity_env = Some((name, parsed));
+                log.verbosity_env = Some(name);
             }
             Err(error) => log
                 .warnings
@@ -229,14 +174,13 @@ fn interpret_env_flag(raw: &OsStr) -> Option<bool> {
     None
 }
 
-fn parse_env_verbosity(raw: &OsStr) -> std::result::Result<u8, String> {
+fn parse_env_verbosity(raw: &OsStr) -> std::result::Result<u8, &'static str> {
     let raw = raw.to_str().ok_or("not valid UTF-8")?;
     crate::cli::parse_verbosity(raw.trim())
 }
 
 fn explain(cli: Cli, env_defaults: &EnvDefaultLog, warn_implies_subreaper: bool) -> Result<i32> {
-    let pdeath = explain_pdeath(&cli)?;
-    let (effective_cmd, policy) = platform_impl::explain_config(&cli)?;
+    let pdeath = cli.pdeath.map_or("none", crate::ParentDeathSignal::as_str);
     let mut out = String::new();
 
     let mut line = |args: std::fmt::Arguments<'_>| {
@@ -267,95 +211,10 @@ fn explain(cli: Cli, env_defaults: &EnvDefaultLog, warn_implies_subreaper: bool)
         Some(ms) => line(format_args!("grace_ms: {ms}")),
         None => line(format_args!("grace_ms: external")),
     }
-    if let Some(signal) = &cli.stop_signal {
-        line(format_args!("additional_stop_signal: {signal}"));
-    }
     line(format_args!("remap_exit: {:?}", cli.remap_exit));
     line(format_args!("expand_env: {}", cli.expand_env));
     line(format_args!("command.original: {:?}", cli.cmd));
-    line(format_args!("command.effective: {effective_cmd:?}"));
-
-    if policy.write_requested {
-        line(format_args!("write_restrict.enabled: true"));
-        line(format_args!("write_restrict.backend: landlock"));
-        line(format_args!(
-            "write_restrict.presets: {:?}",
-            policy.preset_names
-        ));
-        line(format_args!(
-            "write_restrict.warn_only: {}",
-            policy.warn_only
-        ));
-        line(format_args!(
-            "write_restrict.auto_allow_dev: {}",
-            policy.auto_allow_dev
-        ));
-        line(format_args!(
-            "write_restrict.allow_dirs: {}",
-            escaped_list(&policy.writable_dirs)
-        ));
-    } else {
-        line(format_args!("write_restrict.enabled: false"));
-    }
-
-    let enabled = !policy.bind_tcp_ports.is_empty() || !policy.connect_tcp_ports.is_empty();
-    line(format_args!("tcp_restrict.enabled: {enabled}"));
-    if enabled {
-        line(format_args!("tcp_restrict.backend: landlock"));
-        line(format_args!("tcp_restrict.warn_only: {}", policy.warn_only));
-    }
-    for (direction, ports) in [
-        ("bind", &policy.bind_tcp_ports),
-        ("connect", &policy.connect_tcp_ports),
-    ] {
-        let mode = if ports.is_empty() {
-            "unrestricted"
-        } else {
-            "allowlist"
-        };
-        line(format_args!("tcp_restrict.{direction}_mode: {mode}"));
-        if enabled {
-            line(format_args!(
-                "tcp_restrict.{direction}_allow_ports: {ports:?}"
-            ));
-        }
-    }
-
-    if policy.scope_signals || policy.scope_abstract_unix {
-        line(format_args!("ipc_scope.enabled: true"));
-        line(format_args!("ipc_scope.backend: landlock"));
-        line(format_args!("ipc_scope.warn_only: {}", policy.warn_only));
-        line(format_args!("ipc_scope.signals: {}", policy.scope_signals));
-        line(format_args!(
-            "ipc_scope.abstract_unix: {}",
-            policy.scope_abstract_unix
-        ));
-    } else {
-        line(format_args!("ipc_scope.enabled: false"));
-    }
-
-    for (section, enabled, paths) in [
-        (
-            "exec_restrict",
-            policy.exec_requested,
-            &policy.exec_allow_paths,
-        ),
-        (
-            "device_ioctl_restrict",
-            !policy.device_ioctl_allow_paths.is_empty(),
-            &policy.device_ioctl_allow_paths,
-        ),
-    ] {
-        line(format_args!("{section}.enabled: {enabled}"));
-        if enabled {
-            line(format_args!("{section}.backend: landlock"));
-            line(format_args!("{section}.warn_only: {}", policy.warn_only));
-            line(format_args!(
-                "{section}.allow_paths: {}",
-                escaped_list(paths)
-            ));
-        }
-    }
+    platform_impl::explain_config(cli, &mut line)?;
 
     if !env_defaults.warnings.is_empty() {
         line(format_args!("warnings:"));
@@ -427,34 +286,14 @@ fn write_with_signal_protection(write: impl FnOnce() -> io::Result<()>) -> io::R
     result
 }
 
-fn escaped_list(values: &[String]) -> String {
-    let mut out = String::from("[");
-    for (idx, value) in values.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push('"');
-        out.push_str(value);
-        out.push('"');
-    }
-    out.push(']');
-    out
-}
-
-fn setting_source<T>(non_default: bool, applied_env: Option<(&str, T)>) -> String {
-    if let Some((name, _)) = applied_env {
+fn setting_source(non_default: bool, applied_env: Option<&str>) -> String {
+    if let Some(name) = applied_env {
         format!("env:{name}")
     } else if non_default {
         "configured".into()
     } else {
         "default".into()
     }
-}
-
-fn explain_pdeath(cli: &Cli) -> Result<&'static str> {
-    cli.parent_death_signal()
-        .map(|signal| signal.map_or("none", |signal| signal.name))
-        .map_err(Error::usage)
 }
 
 fn validated_config_text(cli: &Cli) -> Result<String> {
@@ -464,24 +303,19 @@ fn validated_config_text(cli: &Cli) -> Result<String> {
 }
 
 fn write_config(path: &Path, cli: &Cli) -> Result<()> {
-    let config_text = validated_config_text(cli)?;
+    write_file_atomically(path, validated_config_text(cli)?.as_bytes())
+}
+
+fn write_file_atomically(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("config path has no parent directory")?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    write_file_atomically(path, config_text.as_bytes())
-}
-
-fn write_file_atomically(path: &Path, content: &[u8]) -> Result<()> {
     let original = existing_config_metadata(path)?;
     // Acquire the handle needed for the final sync before replacing the config.
     #[cfg(unix)]
-    let parent_dir = {
-        let parent = path
-            .parent()
-            .context("config path has no parent directory")?;
-        fs::File::open(parent).with_context(|| format!("open {}", parent.display()))?
-    };
+    let parent_dir =
+        fs::File::open(parent).with_context(|| format!("open {}", parent.display()))?;
     let (temp_path, mut file) = create_temp_file(path, original.is_some())?;
     let temp_path = DropGuard::new(temp_path, |path| {
         let _ = fs::remove_file(path);
@@ -605,7 +439,7 @@ fn create_temp_file(path: &Path, _replacing: bool) -> Result<(PathBuf, fs::File)
         options.mode(if _replacing { 0o600 } else { 0o644 });
     }
     for attempt in 0..MAX_TEMP_ATTEMPTS {
-        let temp_path = temp_path_for_attempt(path, attempt)?;
+        let temp_path = temp_path_for(path, attempt)?;
         match options.open(&temp_path) {
             Ok(file) => return Ok((temp_path, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -622,23 +456,12 @@ fn create_temp_file(path: &Path, _replacing: bool) -> Result<(PathBuf, fs::File)
     )
 }
 
-#[cfg(test)]
-fn temp_path_for(path: &Path) -> Result<PathBuf> {
-    temp_path_for_attempt(path, 0)
-}
-
-fn temp_path_for_attempt(path: &Path, attempt: u32) -> Result<PathBuf> {
+fn temp_path_for(path: &Path, attempt: u32) -> Result<PathBuf> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .context("config path has no valid UTF-8 file name")?;
-    let mut temp_path = path.to_path_buf();
-    temp_path.set_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        attempt
-    ));
-    Ok(temp_path)
+    Ok(path.with_file_name(format!(".{file_name}.tmp.{}.{attempt}", std::process::id())))
 }
 
 #[cfg(test)]
@@ -653,7 +476,7 @@ fn unique_test_name(name: &str) -> String {
 }
 
 #[cfg(test)]
-fn test_dir(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
+pub(crate) fn test_dir(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
     let dir = std::env::temp_dir().join(unique_test_name(name));
     fs::create_dir(&dir).expect("create unique test directory");
     DropGuard::new(dir, |dir| {
@@ -666,8 +489,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_boolean_env_default_is_rejected() {
-        assert!(interpret_env_flag(OsStr::new("   ")).is_none());
+    fn native_boolean_defaults_distinguish_false_from_invalid_values() {
+        for (raw, expected) in [
+            ("true", Some(true)),
+            (" Yes ", Some(true)),
+            ("ON", Some(true)),
+            ("1", Some(true)),
+            ("false", Some(false)),
+            ("No", Some(false)),
+            (" off ", Some(false)),
+            ("0", Some(false)),
+            ("   ", None),
+            ("2", None),
+            ("maybe", None),
+        ] {
+            assert_eq!(interpret_env_flag(OsStr::new(raw)), expected, "{raw:?}");
+        }
     }
 
     fn base_cli() -> Cli {
@@ -678,24 +515,10 @@ mod tests {
     }
 
     #[test]
-    fn control_modes_are_mutually_exclusive() {
-        let mut cli = base_cli();
-        cli.check_config = true;
-        cli.write_config = true;
-
-        let err = run(cli).expect_err("conflicting modes must fail");
-
-        assert!(
-            format!("{err}").contains("--check-config cannot be used with --write-config"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn no_config_cannot_check_config() {
         let mut cli = base_cli();
         cli.no_config = true;
-        cli.check_config = true;
+        cli.mode = Some(ControlMode::CheckConfig);
 
         let err = run(cli).expect_err("contradictory config modes must fail");
 
@@ -708,7 +531,7 @@ mod tests {
     #[test]
     fn check_config_rejects_inline_runtime_options() {
         let cli = Cli {
-            check_config: true,
+            mode: Some(ControlMode::CheckConfig),
             write_allow: vec!["/tmp".into()],
             ..Cli::default()
         };
@@ -722,194 +545,42 @@ mod tests {
     }
 
     #[test]
-    fn print_and_explain_report_the_same_invalid_parent_death_signal_as_the_parser() {
-        let invalid = "\u{1b}[31m";
-        let expected = Cli::try_parse_from(["tino", "--parent-death-signal", invalid])
-            .unwrap_err()
-            .to_string();
-        assert!(expected.contains("supported values:"));
-        for explain in [false, true] {
-            let cli = Cli {
-                pdeath: Some(invalid.into()),
-                print_config: !explain,
-                explain,
-                ..Cli::default()
-            };
-            let err = run(cli).unwrap_err();
-            assert_eq!(err.exit_code(), 2);
-            assert_eq!(err.to_string(), expected);
+    fn invalid_allow_paths_are_usage_errors() {
+        for option in ["--write-allow", "--exec-allow", "--device-ioctl-allow"] {
+            for (value, reason) in [
+                (" /tmp", "surrounding whitespace"),
+                ("/tmp ", "surrounding whitespace"),
+                ("./service", "absolute"),
+                ("/tmp\0x", "NUL bytes"),
+                ("", "cannot be empty"),
+            ] {
+                let cli = Cli::try_parse_from(["tino", "--explain", option, value]).unwrap();
+                let err = run(cli).unwrap_err();
+                let message = err.to_string();
+                assert_eq!(err.exit_code(), 2, "{message}");
+                assert!(
+                    message.contains(option) && message.contains(reason),
+                    "{message}"
+                );
+                assert!(!message.contains('\0'));
+            }
         }
-    }
-
-    #[test]
-    fn explain_pdeath_normalizes_manual_signal() {
-        let cli = Cli {
-            pdeath: Some(" term ".into()),
-            ..Cli::default()
-        };
-
-        let pdeath = explain_pdeath(&cli).expect("manual pdeath signal should normalize");
-
-        assert_eq!(pdeath, "SIGTERM");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn explain_rejects_manual_command_with_embedded_nul() {
         let cli = Cli {
-            explain: true,
+            mode: Some(ControlMode::Explain),
             cmd: vec!["/bin/true".into(), "embedded\0argument".into()],
             ..Cli::default()
         };
-        let err = explain(cli, &EnvDefaultLog::default(), false)
-            .expect_err("explain must reject arguments that cannot be executed");
+        let err = run(cli).expect_err("explain must reject arguments that cannot be executed");
 
         assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("embedded NUL byte"));
-    }
-
-    #[test]
-    fn escaped_list_keeps_preescaped_path_diagnostics_readable() {
-        assert_eq!(
-            escaped_list(&["/tmp/a\\xff".into(), "/tmp/quote\\\"".into()]),
-            r#"["/tmp/a\xff", "/tmp/quote\""]"#
-        );
-    }
-
-    fn apply_env_defaults_from(
-        cli: &mut Cli,
-        vars: &[(&'static str, &'static str)],
-    ) -> EnvDefaultLog {
-        apply_env_defaults_with(cli, |name| {
-            vars.iter()
-                .find_map(|&(key, value)| (key == name).then(|| OsString::from(value)))
-        })
-    }
-
-    #[test]
-    fn env_boolean_defaults_take_effect() {
-        let mut cli = base_cli();
-
-        let log = apply_env_defaults_from(
-            &mut cli,
-            &[("TINO_SUBREAPER", "true"), ("TINO_KILL_PROCESS_GROUP", "0")],
-        );
-        assert!(cli.subreaper);
-        assert!(!cli.pgroup_kill);
-        assert_eq!(log.subreaper_env, Some(("TINO_SUBREAPER", true)));
-        assert_eq!(log.pgroup_env, Some(("TINO_KILL_PROCESS_GROUP", false)));
-        assert!(log.warnings.is_empty());
-    }
-
-    #[test]
-    fn invalid_boolean_env_is_reported() {
-        let mut cli = base_cli();
-
-        let log = apply_env_defaults_from(
-            &mut cli,
-            &[("TINO_SUBREAPER", "maybe"), ("TINI_SUBREAPER", "1")],
-        );
-        assert_eq!(
-            log.warnings,
-            ["invalid boolean env default: TINO_SUBREAPER=maybe"]
-        );
-        assert!(!cli.subreaper);
-    }
-
-    #[test]
-    fn verbosity_env_applies_when_flags_absent() {
-        let mut cli = base_cli();
-
-        let log = apply_env_defaults_from(&mut cli, &[("TINO_VERBOSITY", "3")]);
-        assert_eq!(cli.verbosity, 3);
-        assert_eq!(log.verbosity_env, Some(("TINO_VERBOSITY", 3)));
-        assert!(log.warnings.is_empty());
-    }
-
-    #[test]
-    fn invalid_verbosity_is_logged_without_panicking() {
-        let mut cli = base_cli();
-
-        let log = apply_env_defaults_from(
-            &mut cli,
-            &[("TINO_VERBOSITY", "noise"), ("TINI_VERBOSITY", "3")],
-        );
-        assert_eq!(cli.verbosity, 0);
-        assert!(log.verbosity_env.is_none());
-        assert_eq!(
-            log.warnings,
-            ["invalid TINO_VERBOSITY=noise: invalid digit found in string"]
-        );
-    }
-
-    #[cfg(target_family = "unix")]
-    #[test]
-    fn non_utf8_env_defaults_are_preserved_in_diagnostics() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let mut cli = base_cli();
-        let raw = OsString::from_vec(vec![b'1', 0xff]);
-        let log = apply_env_defaults_with(&mut cli, |name| {
-            (name == "TINO_SUBREAPER").then(|| raw.clone())
-        });
-
-        assert_eq!(
-            log.warnings,
-            [r"invalid boolean env default: TINO_SUBREAPER=1\xff"]
-        );
-        assert!(!cli.subreaper);
-    }
-
-    #[test]
-    fn verbosity_flag_wins_over_env() {
-        let mut cli = base_cli();
-        cli.verbosity = 2;
-
-        let log = apply_env_defaults_from(&mut cli, &[("TINO_VERBOSITY", "3")]);
-        assert_eq!(cli.verbosity, 2);
-        assert!(log.verbosity_env.is_none());
-    }
-
-    #[test]
-    fn boolean_flags_win_over_env() {
-        let mut cli = base_cli();
-        cli.subreaper = true;
-        cli.pgroup_kill = true;
-        let log = apply_env_defaults_from(
-            &mut cli,
-            &[
-                ("TINO_SUBREAPER", "false"),
-                ("TINO_KILL_PROCESS_GROUP", "0"),
-            ],
-        );
-
-        assert!(cli.subreaper);
-        assert!(cli.pgroup_kill);
-        assert!(log.subreaper_env.is_none());
-        assert!(log.pgroup_env.is_none());
-    }
-
-    #[test]
-    fn explain_sources_use_configured_for_merged_cli_state() {
-        let mut cli = Cli {
-            subreaper: true,
-            pgroup_kill: true,
-            verbosity: 1,
-            ..Cli::default()
-        };
-        let env = apply_env_defaults_with(&mut cli, |_| Some("0".into()));
-
-        assert_eq!(
-            setting_source(cli.subreaper, env.subreaper_env),
-            "configured"
-        );
-        assert_eq!(
-            setting_source(cli.pgroup_kill, env.pgroup_env),
-            "configured"
-        );
-        assert_eq!(
-            setting_source(cli.verbosity > 0, env.verbosity_env),
-            "configured"
+        assert!(
+            err.to_string()
+                .contains("argv[1] contains embedded NUL byte")
         );
     }
 
@@ -923,7 +594,7 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).expect("read new config"), "new\n");
         assert!(
-            !temp_path_for(&path).expect("temp path").exists(),
+            !temp_path_for(&path, 0).expect("temp path").exists(),
             "temporary config file should be renamed away"
         );
     }
@@ -1126,7 +797,8 @@ mod tests {
         let outside = dir.join("outside");
         fs::write(&path, b"old\n").expect("write old config");
         fs::write(&outside, b"outside\n").expect("write outside marker");
-        symlink(&outside, temp_path_for(&path).expect("temp path")).expect("create temp symlink");
+        symlink(&outside, temp_path_for(&path, 0).expect("temp path"))
+            .expect("create temp symlink");
 
         write_file_atomically(&path, b"new\n").expect("atomic write");
 
@@ -1185,6 +857,20 @@ mod tests {
             path.is_dir(),
             "destination directory should remain untouched"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_config_creates_missing_directories_and_round_trips() {
+        let dir = test_dir("write-config-new");
+        let path = dir.join("nested/tino.conf");
+        let cli = Cli::try_parse_from(["tino", "--write-config", "-v", "-t0"]).unwrap();
+
+        write_config(&path, &cli).unwrap();
+
+        let config = Cli::load_required_config(&path).unwrap();
+        assert_eq!(config.verbosity, 1);
+        assert_eq!(config.grace_ms, Some(0));
     }
 
     #[test]
