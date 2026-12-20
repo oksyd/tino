@@ -1,3 +1,8 @@
+## [0.1.42] - 2026-12-20
+
+### 🐛 Bug Fixes
+
+- Harden process supervision, CLI validation, and Landlock execution
 ## [0.1.41] - 2026-12-12
 
 ### 🚀 Features
@@ -11,6 +16,7 @@
 ### ⚙️ Miscellaneous Tasks
 
 - Bump rust version
+- Release tino version 0.1.41
 ## [0.1.40] - 2026-11-24
 
 ### 🐛 Bug Fixes
